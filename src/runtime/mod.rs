@@ -7,6 +7,7 @@ use thiserror::Error;
 use crate::domain::{Actor, DomainError};
 
 pub mod agent_worker;
+pub mod cli_worker;
 pub mod provider;
 pub mod reconciler;
 pub mod token;

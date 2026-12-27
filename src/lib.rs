@@ -10,4 +10,5 @@ pub mod plan;
 pub mod runner;
 pub mod runtime;
 pub mod store;
+pub mod supervisor;
 pub mod web;

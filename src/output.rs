@@ -13,6 +13,14 @@ impl OutputMode {
         Self { json, quiet }
     }
 
+    pub const fn is_json(self) -> bool {
+        self.json
+    }
+
+    pub const fn is_quiet(self) -> bool {
+        self.quiet
+    }
+
     pub fn print_json_or_human<T: Serialize>(
         self,
         value: &T,

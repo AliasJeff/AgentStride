@@ -16,21 +16,21 @@ use crate::{
         AddArgs, CheckpointArgs, ClaimArgs, ClaimNextArgs, Cli, CloseArgs, Command, CompactArgs,
         ContextArgs, EventsArgs, HandoffArgs, HeartbeatArgs, ImportArgs, LeaseOwnerArgs, ListArgs,
         PlanCommand, PrimeArgs, ReadyArgs, ReclaimArgs, RememberArgs, ReplayArgs, RestoreArgs,
-        RunArgs, RuntimeCommand, SetupArgs, ShowArgs, TokenArgs, UpdateArgs, WorkerCommand,
+        RunArgs, RuntimeCommand, SetupArgs, ShowArgs, TokenArgs, UpArgs, UpdateArgs, WorkerCommand,
+        WorkerRunArgs,
     },
     domain::{Actor, IssueId, IssuePatch, Priority, Revision, Status},
     output::OutputMode,
-    plan::{
-        GitRepository, PlanError, PlanGraph, PlanProposal, ProposalStatus, export_snapshot,
-        reconcile,
-    },
+    plan::{GitRepository, PlanError, PlanProposal, ProposalStatus, export_snapshot},
     runtime::{
         Command as RuntimeCommandInput, CommandKind, RunId, TaskId, TaskSupersession,
         agent_worker::{AgentRunResult, AgentRunner, AgentWorker, FakeWorker, FakeWorkerConfig},
+        cli_worker::CliAgentWorker,
         provider::OpenAiAgentWorker,
         token::RuntimeTaskToken,
     },
     store::{CompactionCandidate, CompactionMetadata, RuntimeStateResult, Store},
+    supervisor::{SupervisorOptions, TickReport},
 };
 
 const WORKSPACE_DIR: &str = ".agent-stride";
@@ -50,7 +50,9 @@ pub struct App;
 
 impl App {
     pub fn run(cli: Cli) -> Result<(), AppError> {
-        let mode = OutputMode::new(cli.json, cli.quiet);
+        let json_output = cli.json;
+        let quiet_output = cli.quiet;
+        let mode = OutputMode::new(json_output, quiet_output);
 
         match cli.command {
             Command::Init(args) => {
@@ -508,51 +510,10 @@ impl App {
                 Ok(())
             }
             Command::Worker(args) => {
-                let (_, mut store) = open_existing_store(cli.workspace.as_deref())?;
+                let (workspace, mut store) = open_existing_store(cli.workspace.as_deref())?;
                 match args.command {
                     WorkerCommand::Run(args) => {
-                        let worker = Actor::new(args.worker)?;
-                        let started_at = now()?;
-                        let lease_until = after_seconds(&started_at, args.lease_seconds)?;
-                        let result = match args.provider.as_str() {
-                            "fake" => {
-                                let fake_worker = FakeWorker::new(FakeWorkerConfig {
-                                    seed: args.seed,
-                                    failures_before_success: args.failures_before_success,
-                                    crash_at_step: args.crash_at_step,
-                                    duration_steps: args.duration_steps,
-                                    heartbeat_every: None,
-                                    proposal_id: args.proposal_id,
-                                    handoff_to: args.handoff_to,
-                                });
-                                run_agent_worker_once(
-                                    &mut store,
-                                    worker,
-                                    fake_worker,
-                                    &started_at,
-                                    &lease_until,
-                                    args.max_steps,
-                                )?
-                            }
-                            "openai" => {
-                                let openai_worker =
-                                    OpenAiAgentWorker::from_env(args.model, args.timeout_seconds)?;
-                                run_agent_worker_once(
-                                    &mut store,
-                                    worker,
-                                    openai_worker,
-                                    &started_at,
-                                    &lease_until,
-                                    args.max_steps,
-                                )?
-                            }
-                            provider => {
-                                return Err(AppError::InvalidArguments {
-                                    message: format!("unsupported worker provider `{provider}`"),
-                                });
-                            }
-                        };
-                        mode.print_json_or_human(&result, format!("worker run: {:?}", result))?;
+                        run_worker(&workspace, &mut store, args, mode)?;
                     }
                     WorkerCommand::Poll(args) => {
                         let worker = Actor::new(args.worker)?;
@@ -739,6 +700,23 @@ impl App {
                 )?;
                 Ok(())
             }
+            Command::Up(args) => {
+                let (workspace, mut store) = open_existing_store(cli.workspace.as_deref())?;
+                let options = supervisor_options(args, json_output, quiet_output);
+                if options.once {
+                    let report = crate::supervisor::run_once(&workspace, &mut store, &options)?;
+                    mode.print_json_or_human(&report, format_tick_report(&report))?;
+                } else {
+                    let binary = env::current_exe().map_err(|source| {
+                        AppError::Supervisor(crate::supervisor::SupervisorError::Io {
+                            operation: "locate current executable",
+                            source,
+                        })
+                    })?;
+                    crate::supervisor::run_forever(&workspace, store, options, binary)?;
+                }
+                Ok(())
+            }
             Command::Ui(args) => {
                 let (workspace, _store) = open_existing_store(cli.workspace.as_deref())?;
                 crate::web::serve(&workspace, args.run.as_deref(), args.port).map_err(|error| {
@@ -760,25 +738,16 @@ fn reconcile_run(
     supersession_values: &[String],
 ) -> Result<RuntimeStateResult, AppError> {
     let run_id = RunId::new(run_id_value)?;
-    let state = store.runtime_state(&run_id)?;
-    if state.plan_revision != revision {
-        store.ensure_approved_plan_revision(run_id.as_str(), revision)?;
-    }
-    let project_root = workspace.parent().unwrap_or(workspace);
-    let repository = GitRepository::new(project_root);
-    let old_plan = PlanGraph::from_git(&repository, &state.plan_revision)?;
-    let new_plan = PlanGraph::from_git(&repository, revision)?;
     let superseded = parse_supersessions(supersession_values, reason)?;
-    let change = reconcile(&old_plan, &new_plan, &state, superseded, reason)?;
-    let command = state.reconcile_plan(
-        revision.to_owned(),
-        change.discovered,
-        change.ready,
-        change.invalidated,
-        change.superseded,
-        now()?,
-    )?;
-    Ok(store.apply_runtime_command(&run_id, command)?)
+    Ok(crate::plan::reconcile_run(
+        workspace,
+        store,
+        &run_id,
+        revision,
+        reason,
+        superseded,
+        &now()?,
+    )?)
 }
 
 fn parse_supersessions(values: &[String], reason: &str) -> Result<Vec<TaskSupersession>, AppError> {
@@ -1518,19 +1487,190 @@ fn after_seconds(timestamp: &str, seconds: i64) -> Result<String, AppError> {
             message: "lease timestamp and duration must be valid".to_owned(),
         });
     }
-    Ok((OffsetDateTime::now_utc() + time::Duration::seconds(seconds)).format(&Rfc3339)?)
+    let parsed =
+        OffsetDateTime::parse(timestamp, &Rfc3339).map_err(|_| AppError::InvalidArguments {
+            message: format!("invalid lease timestamp `{timestamp}`"),
+        })?;
+    Ok((parsed + time::Duration::seconds(seconds)).format(&Rfc3339)?)
 }
 
-fn run_agent_worker_once<W: AgentWorker>(
+fn supervisor_options(args: UpArgs, json: bool, quiet: bool) -> SupervisorOptions {
+    SupervisorOptions {
+        workers: args.workers,
+        provider: args.provider,
+        model: args.model,
+        agent_cmd: args.agent_cmd,
+        timeout_seconds: args.timeout_seconds,
+        run_filter: args.run,
+        lease_seconds: args.lease_seconds,
+        retry_delay_seconds: args.retry_delay,
+        tick_ms: args.tick_ms,
+        max_steps: args.max_steps,
+        retry_max_attempts: args.retry_max_attempts,
+        retry_initial_backoff_seconds: args.retry_initial_backoff_seconds,
+        retry_max_backoff_seconds: args.retry_max_backoff_seconds,
+        worker_prefix: args.worker_prefix,
+        once: args.once,
+        max_ticks: args.max_ticks,
+        verify_every: args.verify_every,
+        json,
+        quiet,
+    }
+}
+
+fn format_tick_report(report: &TickReport) -> String {
+    let mut parts = Vec::new();
+    if !report.recovered.is_empty() {
+        parts.push(format!("recovered {}", report.recovered.len()));
+    }
+    if !report.reconciled.is_empty() {
+        parts.push(format!("reconciled {}", report.reconciled.len()));
+    }
+    if !report.timers_fired.is_empty() {
+        parts.push(format!("fired {} timer(s)", report.timers_fired.len()));
+    }
+    if !report.verifications.is_empty() {
+        let valid = report
+            .verifications
+            .iter()
+            .filter(|verification| verification.valid)
+            .count();
+        parts.push(format!("verified {valid}/{}", report.verifications.len()));
+    }
+    if !report.errors.is_empty() {
+        parts.push(format!("{} error(s)", report.errors.len()));
+    }
+    if parts.is_empty() {
+        "tick complete: nothing to do".to_owned()
+    } else {
+        format!("tick complete: {}", parts.join(", "))
+    }
+}
+
+fn run_worker(
+    workspace: &Path,
     store: &mut Store,
-    actor: Actor,
+    args: WorkerRunArgs,
+    mode: OutputMode,
+) -> Result<(), AppError> {
+    let actor = Actor::new(args.worker.clone())?;
+    let project_root = workspace.parent().unwrap_or(workspace);
+    match args.provider.as_str() {
+        "fake" => {
+            let worker = FakeWorker::new(FakeWorkerConfig {
+                seed: args.seed,
+                failures_before_success: args.failures_before_success,
+                crash_at_step: args.crash_at_step,
+                duration_steps: args.duration_steps,
+                heartbeat_every: None,
+                proposal_id: args.proposal_id.clone(),
+                handoff_to: args.handoff_to.clone(),
+            });
+            run_worker_loop(store, worker, actor, &args, mode)
+        }
+        "openai" => {
+            let model = args
+                .model
+                .clone()
+                .unwrap_or_else(|| "gpt-5-mini".to_owned());
+            let worker = OpenAiAgentWorker::from_env(model, args.timeout_seconds)?;
+            run_worker_loop(store, worker, actor, &args, mode)
+        }
+        "codex" => {
+            let worker = CliAgentWorker::codex(
+                project_root,
+                workspace,
+                args.lease_seconds,
+                args.timeout_seconds,
+                args.model.clone(),
+            )?;
+            run_worker_loop(store, worker, actor, &args, mode)
+        }
+        "claude" => {
+            let worker = CliAgentWorker::claude(
+                project_root,
+                workspace,
+                args.lease_seconds,
+                args.timeout_seconds,
+                args.model.clone(),
+            )?;
+            run_worker_loop(store, worker, actor, &args, mode)
+        }
+        "cli" => {
+            let command = args
+                .agent_cmd
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| AppError::InvalidArguments {
+                    message: "cli provider requires --agent-cmd".to_owned(),
+                })?;
+            let worker = CliAgentWorker::from_command(
+                project_root,
+                workspace,
+                args.lease_seconds,
+                args.timeout_seconds,
+                &command,
+            )?;
+            run_worker_loop(store, worker, actor, &args, mode)
+        }
+        provider => Err(AppError::InvalidArguments {
+            message: format!("unsupported worker provider `{provider}`"),
+        }),
+    }
+}
+
+fn run_worker_loop<W: AgentWorker>(
+    store: &mut Store,
     worker: W,
-    now: &str,
-    lease_until: &str,
-    max_steps: u32,
-) -> Result<AgentRunResult, AppError> {
-    let mut runner = AgentRunner::new(worker, actor);
-    Ok(runner.run_until_terminal(store, now, lease_until, max_steps)?)
+    actor: Actor,
+    args: &WorkerRunArgs,
+    mode: OutputMode,
+) -> Result<(), AppError> {
+    let mut runner = AgentRunner::new(worker, actor).with_retry_policy(
+        crate::runtime::agent_worker::RetryPolicy {
+            max_attempts: args.retry_max_attempts,
+            initial_backoff_seconds: args.retry_initial_backoff_seconds,
+            max_backoff_seconds: args.retry_max_backoff_seconds,
+        },
+    );
+    loop {
+        let started_at = now()?;
+        let lease_until = after_seconds(&started_at, args.lease_seconds)?;
+        let result = runner.run_until_terminal(store, &started_at, &lease_until, args.max_steps)?;
+        let idle = matches!(result, AgentRunResult::Idle);
+        if args.loop_mode {
+            if !idle {
+                print_worker_result(&result, mode, true)?;
+            }
+            if idle {
+                thread::sleep(Duration::from_millis(args.poll_interval_ms.max(1)));
+            }
+        } else {
+            print_worker_result(&result, mode, false)?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn print_worker_result(
+    result: &AgentRunResult,
+    mode: OutputMode,
+    streaming: bool,
+) -> Result<(), AppError> {
+    if mode.is_quiet() {
+        return Ok(());
+    }
+    if mode.is_json() {
+        if streaming {
+            println!("{}", serde_json::to_string(result)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(result)?);
+        }
+    } else {
+        println!("worker run: {result:?}");
+    }
+    Ok(())
 }
 
 fn issue_runner_token(store: &Store, args: TokenArgs) -> Result<String, AppError> {
@@ -2010,6 +2150,9 @@ pub enum AppError {
     #[error(transparent)]
     AgentWorker(#[from] crate::runtime::agent_worker::AgentWorkerError),
 
+    #[error(transparent)]
+    Supervisor(#[from] crate::supervisor::SupervisorError),
+
     #[error("ui server error: {message}")]
     Ui { message: String },
 
@@ -2039,6 +2182,7 @@ impl AppError {
             Self::RuntimeToken(_) => "runtime_token_error",
             Self::AgentRunner(_) => "agent_runner_error",
             Self::AgentWorker(_) => "agent_worker_error",
+            Self::Supervisor(_) => "supervisor_error",
             Self::Ui { .. } => "ui_error",
             Self::Domain(_) => "domain_error",
             Self::Time(_) => "time_error",
@@ -2063,8 +2207,19 @@ impl AppError {
             Self::RuntimeToken(_) => 1,
             Self::AgentRunner(_) => 1,
             Self::AgentWorker(_) => 1,
+            Self::Supervisor(_) => 1,
             Self::Ui { .. } => 1,
             Self::Replay { .. } => 1,
+        }
+    }
+}
+
+impl From<crate::plan::ReconcileRunError> for AppError {
+    fn from(error: crate::plan::ReconcileRunError) -> Self {
+        match error {
+            crate::plan::ReconcileRunError::Plan(error) => Self::Plan(error),
+            crate::plan::ReconcileRunError::Storage(error) => Self::Storage(error),
+            crate::plan::ReconcileRunError::Runtime(error) => Self::Runtime(error),
         }
     }
 }

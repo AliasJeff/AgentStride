@@ -121,8 +121,81 @@ pub enum Command {
     Reconcile(ReconcileArgs),
     /// Manage Git-backed plan revisions.
     Plan(PlanArgs),
+    /// Run the supervisor loop that drains runs and recycles leases.
+    Up(UpArgs),
     /// Open the local read-only observability UI.
     Ui(UiArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct UpArgs {
+    /// Number of worker processes to supervise.
+    #[arg(long, default_value_t = 1)]
+    pub workers: usize,
+
+    /// Worker provider passed to spawned workers.
+    #[arg(long, default_value = "fake", value_parser = ["fake", "openai", "codex", "claude", "cli"])]
+    pub provider: String,
+
+    /// Model passed to the selected worker provider.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Command line for the generic cli provider.
+    #[arg(long)]
+    pub agent_cmd: Option<String>,
+
+    /// Provider request timeout in seconds.
+    #[arg(long, default_value_t = 120)]
+    pub timeout_seconds: u64,
+
+    /// Limit supervision to one run.
+    #[arg(long)]
+    pub run: Option<String>,
+
+    /// Lease duration in seconds for worker attempts.
+    #[arg(long, default_value_t = 60)]
+    pub lease_seconds: i64,
+
+    /// Retry delay in seconds after an expired lease.
+    #[arg(long, default_value_t = 1)]
+    pub retry_delay: i64,
+
+    /// Control-plane tick interval in milliseconds.
+    #[arg(long, default_value_t = 500)]
+    pub tick_ms: u64,
+
+    /// Maximum execution steps within one durable attempt.
+    #[arg(long, default_value_t = 100)]
+    pub max_steps: u32,
+
+    /// Maximum attempts for a transient task failure.
+    #[arg(long, default_value_t = 3)]
+    pub retry_max_attempts: u32,
+
+    /// Initial retry backoff in seconds.
+    #[arg(long, default_value_t = 5)]
+    pub retry_initial_backoff_seconds: i64,
+
+    /// Maximum retry backoff in seconds.
+    #[arg(long, default_value_t = 300)]
+    pub retry_max_backoff_seconds: i64,
+
+    /// Prefix for spawned worker identities.
+    #[arg(long, default_value = "worker")]
+    pub worker_prefix: String,
+
+    /// Run one control-plane tick and exit without workers.
+    #[arg(long)]
+    pub once: bool,
+
+    /// Stop after this many ticks; zero runs until interrupted.
+    #[arg(long, default_value_t = 0)]
+    pub max_ticks: u64,
+
+    /// Verify run history every N ticks.
+    #[arg(long, default_value_t = 10)]
+    pub verify_every: u64,
 }
 
 #[derive(Debug, Args)]
@@ -505,13 +578,25 @@ pub struct WorkerRunArgs {
     #[arg(long)]
     pub worker: String,
 
-    /// Agent provider: fake or openai.
-    #[arg(long, default_value = "fake", value_parser = ["fake", "openai"])]
+    /// Agent provider: fake, openai, codex, claude, or cli.
+    #[arg(long, default_value = "fake", value_parser = ["fake", "openai", "codex", "claude", "cli"])]
     pub provider: String,
 
-    /// OpenAI model when --provider openai is selected.
-    #[arg(long, default_value = "gpt-5-mini")]
-    pub model: String,
+    /// Model passed to the selected provider.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Command line used by the generic cli provider.
+    #[arg(long)]
+    pub agent_cmd: Option<String>,
+
+    /// Keep polling for durable tasks instead of exiting after one run.
+    #[arg(long = "loop")]
+    pub loop_mode: bool,
+
+    /// Poll interval while idle in loop mode, in milliseconds.
+    #[arg(long, default_value_t = 250)]
+    pub poll_interval_ms: u64,
 
     /// Provider request timeout in seconds.
     #[arg(long, default_value_t = 120)]
@@ -536,6 +621,18 @@ pub struct WorkerRunArgs {
     /// Maximum execution steps within one durable attempt.
     #[arg(long, default_value_t = 100)]
     pub max_steps: u32,
+
+    /// Maximum attempts for a transient task failure.
+    #[arg(long, default_value_t = 3)]
+    pub retry_max_attempts: u32,
+
+    /// Initial retry backoff in seconds.
+    #[arg(long, default_value_t = 5)]
+    pub retry_initial_backoff_seconds: i64,
+
+    /// Maximum retry backoff in seconds.
+    #[arg(long, default_value_t = 300)]
+    pub retry_max_backoff_seconds: i64,
 
     /// Simulate a process crash at this step.
     #[arg(long)]

@@ -57,6 +57,10 @@ pub trait AgentWorker {
 pub enum AgentWorkerError {
     #[error("agent worker failed: {message}")]
     Provider { message: String },
+    #[error("agent lost its lease: {message}")]
+    LeaseLost { message: String },
+    #[error("agent process failed: {0}")]
+    Process(#[from] std::io::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]

@@ -12,6 +12,7 @@ dependencies = [
  "criterion",
  "hex",
  "hmac",
+ "libc",
  "predicates",
  "proptest",
  "rusqlite",

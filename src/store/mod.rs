@@ -25,8 +25,8 @@ pub use journal::{JournalEvent, JournalPage, SnapshotImportResult};
 pub use memories::{Memory, MemoryGovernance};
 pub use messages::Message;
 pub use runtime::{
-    RuntimeEventPage, RuntimeRecoveryReport, RuntimeRunSummary, RuntimeStateResult,
-    RuntimeTaskLease, RuntimeVerification,
+    DueRuntimeTimer, RuntimeEventPage, RuntimeRecoveryReport, RuntimeRunSummary,
+    RuntimeStateResult, RuntimeTaskLease, RuntimeVerification,
 };
 pub use sqlite::Store;
 

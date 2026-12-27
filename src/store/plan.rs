@@ -116,6 +116,22 @@ impl Store {
             })
     }
 
+    pub fn list_approved_plan_proposals(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<PlanProposal>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT proposal_id, run_id, base_revision, head_revision,
+                    author, reason, status, created_at, approved_by, approved_at
+             FROM plan_proposals
+             WHERE run_id = ?1 AND status = 'approved'
+             ORDER BY approved_at, proposal_id",
+        )?;
+        let rows = statement.query_map(params![run_id], decode_proposal)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn ensure_approved_plan_revision(
         &self,
         run_id: &str,
@@ -298,5 +314,44 @@ mod tests {
             store.approve_plan_proposal("proposal-1", "reviewer", "2026-09-29T00:00:02Z"),
             Err(super::super::StoreError::PlanConflict { .. })
         ));
+    }
+
+    #[test]
+    fn approved_proposals_are_listed_per_run_in_approval_order() {
+        let mut store = store();
+        assert!(
+            store
+                .list_approved_plan_proposals("proposal-run")
+                .expect("empty")
+                .is_empty()
+        );
+
+        let mut first = proposal();
+        first.proposal_id = "proposal-first".to_owned();
+        first.head_revision = "plan-2".to_owned();
+        let mut second = proposal();
+        second.proposal_id = "proposal-second".to_owned();
+        second.head_revision = "plan-3".to_owned();
+        store.create_plan_proposal(&first).expect("create first");
+        store.create_plan_proposal(&second).expect("create second");
+        store
+            .approve_plan_proposal("proposal-second", "reviewer", "2026-09-29T00:00:03Z")
+            .expect("approve second");
+        store
+            .approve_plan_proposal("proposal-first", "reviewer", "2026-09-29T00:00:02Z")
+            .expect("approve first");
+
+        let approved = store
+            .list_approved_plan_proposals("proposal-run")
+            .expect("approved");
+        assert_eq!(approved.len(), 2);
+        assert_eq!(approved[0].proposal_id, "proposal-first");
+        assert_eq!(approved[1].proposal_id, "proposal-second");
+        assert!(
+            store
+                .list_approved_plan_proposals("other-run")
+                .expect("other run")
+                .is_empty()
+        );
     }
 }

@@ -68,6 +68,14 @@ pub struct RuntimeRecoveryReport {
     pub state: MutableState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DueRuntimeTimer {
+    pub timer_id: crate::runtime::TimerId,
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub fire_at: String,
+}
+
 struct EventMetadata {
     event_type: &'static str,
     task_id: Option<String>,
@@ -582,6 +590,45 @@ impl Store {
         let result = apply_runtime_command_in_transaction(&transaction, &run_id, command)?;
         transaction.commit()?;
         Ok(result)
+    }
+
+    pub fn list_due_runtime_timers(
+        &self,
+        now: &str,
+        limit: usize,
+    ) -> Result<Vec<DueRuntimeTimer>, StoreError> {
+        if now.trim().is_empty() {
+            return Err(crate::runtime::RuntimeError::EmptyTimestamp.into());
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT timer_id, run_id, task_id, fire_at
+             FROM runtime_timers
+             WHERE status = 'pending' AND fire_at <= ?1
+             ORDER BY fire_at, timer_id
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![now, limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut timers = Vec::new();
+        for row in rows {
+            let (timer_id, run_id, task_id, fire_at) = row?;
+            timers.push(DueRuntimeTimer {
+                timer_id: crate::runtime::TimerId::new(timer_id)?,
+                run_id: RunId::new(run_id)?,
+                task_id: TaskId::new(task_id)?,
+                fire_at,
+            });
+        }
+        Ok(timers)
     }
 
     pub fn fire_runtime_timer(
@@ -2127,5 +2174,85 @@ mod tests {
             )
             .expect("poll retry");
         assert_ne!(retry.durable_task_id, lease.durable_task_id);
+    }
+
+    #[test]
+    fn due_timers_are_listed_only_after_fire_at_and_disappear_after_firing() {
+        let mut store = setup_store();
+        store
+            .start_run(run_id(), "plan-1", start_command())
+            .expect("start run");
+        store
+            .apply_runtime_command(
+                &run_id(),
+                command(
+                    "discover-task",
+                    CommandKind::DiscoverTask {
+                        task_id: task_id(),
+                        now: "2026-09-29T00:00:01Z".to_owned(),
+                    },
+                ),
+            )
+            .expect("discover task");
+        store
+            .apply_runtime_command(
+                &run_id(),
+                command(
+                    "schedule-task",
+                    CommandKind::ScheduleTask {
+                        task_id: task_id(),
+                        now: "2026-09-29T00:00:02Z".to_owned(),
+                    },
+                ),
+            )
+            .expect("schedule task");
+        let (lease, _) = store
+            .poll_runtime_task(
+                Actor::new("worker-a").expect("actor"),
+                "2026-09-29T00:00:03Z",
+                "2026-09-29T00:00:05Z",
+            )
+            .expect("poll task");
+        store
+            .timeout_runtime_task(
+                &lease.durable_task_id,
+                crate::runtime::TimerId::new("timer-due").expect("timer"),
+                "2026-09-29T00:00:10Z",
+                "2026-09-29T00:00:06Z",
+            )
+            .expect("timeout task");
+
+        assert!(
+            store
+                .list_due_runtime_timers("2026-09-29T00:00:09Z", 10)
+                .expect("list due")
+                .is_empty()
+        );
+        let due = store
+            .list_due_runtime_timers("2026-09-29T00:00:10Z", 10)
+            .expect("list due");
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].timer_id.as_str(), "timer-due");
+        assert_eq!(due[0].run_id, run_id());
+        assert_eq!(due[0].task_id, task_id());
+        assert!(
+            store
+                .list_due_runtime_timers("2026-09-29T00:00:20Z", 0)
+                .expect("zero limit")
+                .is_empty()
+        );
+
+        store
+            .fire_runtime_timer(
+                crate::runtime::TimerId::new("timer-due").expect("timer"),
+                "2026-09-29T00:00:10Z",
+            )
+            .expect("fire timer");
+        assert!(
+            store
+                .list_due_runtime_timers("2026-09-29T00:00:20Z", 10)
+                .expect("list due")
+                .is_empty()
+        );
     }
 }
