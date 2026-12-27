@@ -119,10 +119,58 @@ leases. `scripts/parallel-branches-demo.sh` runs a release DAG (fan-out,
 three-way join, final gate) with three concurrent workers; one branch fails
 transiently and recovers behind a durable retry timer while the others keep
 running. The reconciles between waves are the proof that downstream work stays
-gated until every predecessor succeeds. `tests/parallel_branches.rs` covers a
-wider shape — a docs branch that bypasses the join and feeds the release
-directly — with the same deterministic assertions.
+gated until every predecessor succeeds.
 
 `tests/parallel_branches.rs` asserts the same semantics deterministically:
 wave membership, dependency gating across a failed branch, retry attempt
-numbering, and history verification.
+numbering, and history verification. It also covers a wider shape, with a docs
+branch that bypasses the join and feeds the release directly.
+
+## Supervisor
+
+`as up` is the resident control loop for local runs. Each tick does four
+things:
+
+1. recover expired leases for running runs;
+2. reconcile a run when it has no tasks, has pending tasks, or has an approved
+   plan proposal based on the current revision;
+3. fire pending timers whose `fire_at` has passed;
+4. verify history on demand.
+
+It also spawns and supervises worker processes (`as worker run --loop`) and
+restarts them if they exit. Worker processes run in their own process groups,
+so stopping the supervisor also stops the agents they launched. The supervisor
+uses the same `Store` API and SQLite transactions as every other interface.
+There is no side channel.
+
+Run one control-plane tick without starting workers:
+
+```bash
+as up --once --json
+```
+
+Run the supervisor until interrupted:
+
+```bash
+as up --workers 3 --provider fake --tick-ms 500
+```
+
+## Real agent workers
+
+`as worker run` supports `codex` and `claude` presets plus a generic `cli`
+provider. The adapter builds a prompt from the task description in the plan
+revision, the latest checkpoint, and recent runtime events. It writes logs and
+an optional outcome file under `.agent-stride/agents/`.
+
+While the external agent runs, the worker refreshes its lease at a third of
+the lease duration. If the heartbeat fails, the worker kills the agent process
+and returns an error, so a fenced worker cannot keep changing the repository.
+
+The adapter maps exit codes and output into `AgentOutcome` values:
+
+- exit code 0 becomes `completed`;
+- non-zero output containing rate limits, timeouts, or transient network
+  errors becomes a retryable failure;
+- other non-zero exits become permanent failures;
+- if the agent writes a JSON outcome to `AGENT_STRIDE_OUTCOME_FILE`, that value
+  is used instead of the exit-code mapping.

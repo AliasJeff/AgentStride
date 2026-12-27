@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AgentStride: Durable execution for long-running agent work</title>
-<meta name="description" content="AgentStride is a local-first Rust runtime for coding agents that do long, multi-step work. The goal lives in Git, the progress in SQLite. When sessions end or workers crash, the run picks up where it stopped.">
+<meta name="description" content="AgentStride is a local-first Rust runtime for long-running coding agents. It stores the goal in Git and the execution history in SQLite, while a supervisor loop recovers crashed workers, fires retry timers, and drives plans through approved revisions.">
 <meta property="og:title" content="AgentStride: Durable execution for long-running agent work">
-<meta property="og:description" content="Your agent forgets. The run doesn't. The goal lives in Git, the progress in SQLite, so long agent runs survive dead sessions, crashed workers, and plan changes.">
+<meta property="og:description" content="Your agent forgets. The run doesn't. The goal lives in Git, the progress in SQLite, and a supervisor loop keeps the work moving through crashes, retries, and plan changes.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://aliasjeff.github.io/AgentStride/">
 <meta property="og:image" content="https://aliasjeff.github.io/AgentStride/execution-map.png">
@@ -989,12 +989,13 @@
     <div class="grid-4">
       <div class="feat">
         <span class="icon" aria-hidden="true">🌿</span>
-        <h3><span class="en">Versioned goals</span><span class="zh">版本化的目标</span></h3>
+        <h3><span class="en">Versioned DAG goals</span><span class="zh">版本化的 DAG 目标</span></h3>
         <p>
-          <span class="en">The goal is tasks and <code>blocks</code> edges as JSONL in Git. A revision is
-          immutable; growing the goal means proposing a new one.</span>
-          <span class="zh">目标就是 Git 里 tasks 与 <code>blocks</code> 边的 JSONL。revision 不可变，
-          让目标生长就意味着提出一个新的 revision。</span>
+          <span class="en">Tasks and <code>blocks</code> edges live as JSONL in Git. A revision is
+          immutable, and ready work derives from authoritative state so independent branches run
+          concurrently under separate leases.</span>
+          <span class="zh">目标以 tasks 与 <code>blocks</code> 边的 JSONL 存在 Git 里。revision 不可变，
+          ready 工作从权威状态推导，独立分支在各自租约下并行执行。</span>
         </p>
       </div>
       <div class="feat">
@@ -1026,12 +1027,24 @@
         </p>
       </div>
       <div class="feat">
-        <span class="icon" aria-hidden="true">◇</span>
-        <h3><span class="en">The goal is a DAG</span><span class="zh">目标是一张 DAG</span></h3>
+        <span class="icon" aria-hidden="true">🔁</span>
+        <h3><span class="en">Supervisor loop</span><span class="zh">Supervisor 循环</span></h3>
         <p>
-          <span class="en">Chains, diamonds, fan-in: ready work derives from authoritative state, and
-          independent branches run concurrently under separate leases.</span>
-          <span class="zh">链、菱形、扇入：ready 工作从权威状态推导而来，独立分支在各自租约下并发执行。</span>
+          <span class="en"><code>as up</code> runs the control loop: reconcile plans, recover expired
+          leases, fire due timers, verify history, and restart worker processes that exit.</span>
+          <span class="zh"><code>as up</code> 负责常驻控制循环：对齐计划、回收过期租约、触发到期定时器、
+          校验历史，并重启异常退出的 worker 进程。</span>
+        </p>
+      </div>
+      <div class="feat">
+        <span class="icon" aria-hidden="true">🤖</span>
+        <h3><span class="en">Real agent workers</span><span class="zh">真实 agent worker</span></h3>
+        <p>
+          <span class="en"><code>as worker run</code> supports Codex, Claude, OpenAI, a deterministic fake
+          worker, or any CLI command. It sends lease heartbeats while the agent runs and maps exit
+          codes to transient or permanent failures.</span>
+          <span class="zh"><code>as worker run</code> 支持 Codex、Claude、OpenAI、确定性 fake worker
+          或任意 CLI 命令。agent 运行期间持续续租，退出码会映射成可重试或永久失败。</span>
         </p>
       </div>
       <div class="feat">
@@ -1042,16 +1055,6 @@
           lifecycles, and the live event stream.</span>
           <span class="zh">只读的 Web UI 重放任意一次 run：带波次标注的分支 DAG、attempt 生命周期、
           以及实时事件流。</span>
-        </p>
-      </div>
-      <div class="feat">
-        <span class="icon" aria-hidden="true">🔌</span>
-        <h3><span class="en">CLI + MCP</span><span class="zh">CLI + MCP</span></h3>
-        <p>
-          <span class="en"><code>as</code> is the stable human surface with JSON output; <code>as mcp</code>
-          is a local stdio MCP server for agent integration.</span>
-          <span class="zh"><code>as</code> 是面向人和自动化的稳定入口，带 JSON 输出；<code>as mcp</code>
-          是本地 stdio MCP 服务器，供 agent 集成。</span>
         </p>
       </div>
       <div class="feat">
@@ -1074,9 +1077,10 @@
     <h2><span class="en">Goals are stored as data. Execution is recorded as a log.</span><span class="zh">目标以数据形式存储。执行以日志形式记录。</span></h2>
     <p class="section-sub">
       <span class="en">AgentStride treats the goal as data and execution as an append-only state machine.
-      A reconciler joins the two without rewriting completed history.</span>
+      A supervisor runs this loop continuously, and a reconciler joins the two without rewriting
+      completed history.</span>
       <span class="zh">AgentStride 把目标当作数据，把执行当作只追加的状态机。
-      调和器（reconciler）把两者对齐，而不重写已完成的历史。</span>
+      supervisor 持续运行这个循环，调和器（reconciler）把两者对齐，而不重写已完成的历史。</span>
     </p>
 
     <div class="flow" role="img" aria-label="Git plan revision feeds a run, which schedules durable tasks that workers attempt; all of it lands in one history that drives checkpoint, retry, timeout, recovery, and handoff.">
@@ -1180,7 +1184,21 @@
       一条分支失败一次后挂在持久重试定时器后面恢复。</span>
     </p>
 
-    <div class="grid-3">
+    <div class="grid-2">
+      <div class="demo">
+        <h3><span class="en">Supervisor recovery</span><span class="zh">Supervisor 恢复</span></h3>
+        <p>
+          <span class="en">Start a run with <code>as up</code>, kill a worker process mid-attempt, and
+          watch the supervisor recover the expired lease, fire the retry timer, start a replacement
+          worker, and verify the final history.</span>
+          <span class="zh">用 <code>as up</code> 启动 run，中途 kill 掉 worker 进程，观察 supervisor
+          回收过期租约、触发重试定时器、拉起替代 worker，最后校验历史。</span>
+        </p>
+        <div class="cmd">
+          <code>./scripts/supervisor-demo.sh</code>
+          <button class="copy" type="button" aria-label="Copy command">copy</button>
+        </div>
+      </div>
       <div class="demo">
         <h3><span class="en">Parallel branches</span><span class="zh">并行分支</span></h3>
         <p>
@@ -1243,10 +1261,14 @@
 <span class="p">$</span> as add <span class="arg">"Design storage"</span>
 <span class="p">$</span> as add <span class="arg">"Implement storage"</span>
 <span class="p">$</span> as link <span class="arg">&lt;implement-id&gt;</span> --blocks <span class="arg">&lt;design-id&gt;</span>
+<span class="p">$</span> as plan export
+<span class="p">$</span> git add .tasks &amp;&amp; git commit -m <span class="arg">"plan"</span>
 
-<span class="c"># run it: derived, leased, fenced</span>
-<span class="p">$</span> as ready --json
-<span class="p">$</span> as claim-next --actor worker-a --json</pre>
+<span class="c"># start the run and the supervisor</span>
+<span class="p">$</span> as runtime start demo-run --plan <span class="arg">&lt;commit&gt;</span>
+<span class="p">$</span> as up --workers 3 --provider fake
+
+<span class="c"># real agents: --provider codex | claude | cli --agent-cmd "..."</span></pre>
       <pre class="zh"><span class="c"># 构建 CLI</span>
 <span class="p">$</span> cargo build --bin as
 
@@ -1255,12 +1277,18 @@
 <span class="p">$</span> as add <span class="arg">"Design storage"</span>
 <span class="p">$</span> as add <span class="arg">"Implement storage"</span>
 <span class="p">$</span> as link <span class="arg">&lt;implement-id&gt;</span> --blocks <span class="arg">&lt;design-id&gt;</span>
+<span class="p">$</span> as plan export
+<span class="p">$</span> git add .tasks &amp;&amp; git commit -m <span class="arg">"plan"</span>
 
-<span class="c"># 运行：推导、租约、围栏</span>
-<span class="p">$</span> as ready --json
-<span class="p">$</span> as claim-next --actor worker-a --json</pre>
+<span class="c"># 启动 run 和 supervisor</span>
+<span class="p">$</span> as runtime start demo-run --plan <span class="arg">&lt;commit&gt;</span>
+<span class="p">$</span> as up --workers 3 --provider fake
+
+<span class="c"># 真实 agent：--provider codex | claude | cli --agent-cmd "..."</span></pre>
     </div>
     <div class="interfaces">
+      <span><b>as up</b> · <span class="en">supervisor loop</span><span class="zh">supervisor 循环</span></span>
+      <span><b>as worker</b> · <span class="en">codex / claude / cli</span><span class="zh">codex / claude / cli</span></span>
       <span><b>as</b> · <span class="en">cli + json</span><span class="zh">命令行 + JSON</span></span>
       <span><b>as mcp</b> · <span class="en">stdio mcp server</span><span class="zh">stdio MCP 服务器</span></span>
       <span><b>as ui</b> · <span class="en">read-only console</span><span class="zh">只读控制台</span></span>

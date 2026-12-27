@@ -99,7 +99,11 @@ human confirmation.
 ## Interfaces
 
 The stable human and automation surface is the `as` CLI with JSON output.
-`as mcp` exposes a local stdio MCP server. The UI is read-only and exists to
-inspect a run, its attempts, recovery events, and plan revision.
+`as up` is the resident supervisor that reconciles runs, recovers leases,
+fires due timers, verifies history, and manages worker processes. `as worker
+run` executes durable tasks with a fake worker, an OpenAI provider, Codex or
+Claude presets, or a generic CLI command. `as mcp` exposes a local stdio MCP
+server. The UI is read-only and exists to inspect a run, its attempts, recovery
+events, and plan revision.
 
 No remote service is required.
