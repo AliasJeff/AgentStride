@@ -43,9 +43,18 @@ pub struct CliAgentWorker {
     flavor: Flavor,
     prompt_mode: PromptMode,
     cwd: PathBuf,
+    workspace_dir: PathBuf,
     artifacts_dir: PathBuf,
     timeout: Duration,
     lease_seconds: i64,
+    worktree: bool,
+}
+
+struct Worktree {
+    path: PathBuf,
+    branch: String,
+    base_revision: String,
+    project_root: PathBuf,
 }
 
 impl CliAgentWorker {
@@ -138,20 +147,27 @@ impl CliAgentWorker {
             flavor,
             prompt_mode,
             cwd: project_root.to_path_buf(),
+            workspace_dir: workspace.to_path_buf(),
             artifacts_dir: workspace.join("agents"),
             timeout: Duration::from_secs(timeout_seconds),
             lease_seconds,
+            worktree: false,
         })
     }
 
-    fn command(&self, prompt: &str, last_message_path: &Path) -> Command {
+    pub fn with_worktree(mut self, enabled: bool) -> Self {
+        self.worktree = enabled;
+        self
+    }
+
+    fn command(&self, cwd: &Path, prompt: &str, last_message_path: &Path) -> Command {
         let mut command = Command::new(&self.program);
         match &self.flavor {
             Flavor::Codex { model } => {
                 command
                     .arg("exec")
                     .arg("--cd")
-                    .arg(&self.cwd)
+                    .arg(cwd)
                     .arg("--sandbox")
                     .arg("workspace-write")
                     .arg("--output-last-message")
@@ -262,12 +278,28 @@ impl AgentWorker for CliAgentWorker {
         let _ = fs::remove_file(&outcome_path);
         let _ = fs::remove_file(&last_message_path);
 
-        let prompt = build_prompt(&self.cwd, &context, lease, &outcome_path);
+        let prepared_worktree = if self.worktree {
+            Some(self.prepare_worktree(lease, &context)?)
+        } else {
+            None
+        };
+        let cwd = prepared_worktree
+            .as_ref()
+            .map(|worktree| worktree.path.clone())
+            .unwrap_or_else(|| self.cwd.clone());
+
+        let prompt = build_prompt(
+            &cwd,
+            &context,
+            lease,
+            &outcome_path,
+            prepared_worktree.is_some(),
+        );
         let stdout_file = fs::File::create(&stdout_path)?;
         let stderr_file = fs::File::create(&stderr_path)?;
-        let mut command = self.command(&prompt, &last_message_path);
+        let mut command = self.command(&cwd, &prompt, &last_message_path);
         command
-            .current_dir(&self.cwd)
+            .current_dir(&cwd)
             .stdin(if self.prompt_mode == PromptMode::Stdin {
                 Stdio::piped()
             } else {
@@ -281,11 +313,18 @@ impl AgentWorker for CliAgentWorker {
             .env("AGENT_STRIDE_PLAN_REVISION", &context.plan_revision)
             .env("AGENT_STRIDE_LEASE_UNTIL", &lease.lease_until)
             .env("AGENT_STRIDE_OUTCOME_FILE", &outcome_path);
+        if let Ok(executable) = std::env::current_exe() {
+            command.env("AGENT_STRIDE_CLI", executable);
+        }
+        if let Some(worktree) = &prepared_worktree {
+            command.env("AGENT_STRIDE_WORKTREE", &worktree.path);
+        }
 
         let mut child = command.spawn()?;
         if self.prompt_mode == PromptMode::Stdin
             && let Some(mut stdin) = child.stdin.take()
             && let Err(error) = stdin.write_all(prompt.as_bytes())
+            && error.kind() != std::io::ErrorKind::BrokenPipe
         {
             let _ = child.kill();
             let _ = child.wait();
@@ -299,7 +338,7 @@ impl AgentWorker for CliAgentWorker {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    return self.finish(
+                    let outcome = self.finish(
                         status,
                         lease,
                         &outcome_path,
@@ -307,7 +346,11 @@ impl AgentWorker for CliAgentWorker {
                         &stdout_path,
                         &stderr_path,
                         started,
-                    );
+                    )?;
+                    if let Some(worktree) = prepared_worktree.as_ref() {
+                        return self.finalize_worktree(outcome, worktree, lease);
+                    }
+                    return Ok(outcome);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -344,11 +387,131 @@ impl AgentWorker for CliAgentWorker {
     }
 }
 
+impl CliAgentWorker {
+    fn prepare_worktree(
+        &self,
+        lease: &RuntimeTaskLease,
+        context: &AgentContext,
+    ) -> Result<Worktree, AgentWorkerError> {
+        let worktrees_dir = self.workspace_dir.join("worktrees");
+        fs::create_dir_all(&worktrees_dir)?;
+        let run_slug = sanitize(lease.run_id.as_str());
+        let task_slug = sanitize(lease.task_id.as_str());
+        let path = worktrees_dir.join(format!("{run_slug}-{task_slug}-a{}", lease.attempt));
+        let branch = format!("agent-stride/{run_slug}/{task_slug}-a{}", lease.attempt);
+        if path.exists() {
+            let _ = self.git_capture(
+                &self.cwd,
+                &["worktree", "remove", "--force", &path.to_string_lossy()],
+            );
+            let _ = fs::remove_dir_all(&path);
+        }
+        let path_string = path.to_string_lossy().into_owned();
+        self.git_capture(
+            &self.cwd,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &path_string,
+                &context.plan_revision,
+            ],
+        )?;
+        Ok(Worktree {
+            path,
+            branch,
+            base_revision: context.plan_revision.clone(),
+            project_root: self.cwd.clone(),
+        })
+    }
+
+    fn finalize_worktree(
+        &self,
+        outcome: AgentOutcome,
+        worktree: &Worktree,
+        lease: &RuntimeTaskLease,
+    ) -> Result<AgentOutcome, AgentWorkerError> {
+        let AgentOutcome::Completed { mut result } = outcome else {
+            return Ok(match outcome {
+                AgentOutcome::Failed { kind, message } => AgentOutcome::Failed {
+                    kind,
+                    message: format!("{message}\n(worktree kept at {})", worktree.path.display()),
+                },
+                other => other,
+            });
+        };
+        let status = self.git_capture(&worktree.path, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            self.git_capture(&worktree.path, &["add", "-A"])?;
+            let message = format!(
+                "agent-stride: {} attempt {}",
+                lease.task_id.as_str(),
+                lease.attempt
+            );
+            self.git_capture(
+                &worktree.path,
+                &[
+                    "-c",
+                    "user.name=AgentStride",
+                    "-c",
+                    "user.email=agent-stride@local",
+                    "commit",
+                    "-qm",
+                    &message,
+                ],
+            )?;
+        }
+        let commit = self
+            .git_capture(&worktree.path, &["rev-parse", "HEAD"])?
+            .trim()
+            .to_owned();
+        self.git_capture(
+            &worktree.project_root,
+            &["branch", "-f", &worktree.branch, &commit],
+        )?;
+        let path_string = worktree.path.to_string_lossy().into_owned();
+        if self
+            .git_capture(
+                &worktree.project_root,
+                &["worktree", "remove", "--force", &path_string],
+            )
+            .is_err()
+        {
+            let _ = fs::remove_dir_all(&worktree.path);
+            let _ = self.git_capture(&worktree.project_root, &["worktree", "prune"]);
+        }
+        result["worktree"] = json!({
+            "isolated": true,
+            "branch": worktree.branch,
+            "commit": commit,
+            "base_revision": worktree.base_revision,
+        });
+        Ok(AgentOutcome::Completed { result })
+    }
+
+    fn git_capture(&self, directory: &Path, args: &[&str]) -> Result<String, AgentWorkerError> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(provider_error(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
 fn build_prompt(
     cwd: &Path,
     context: &AgentContext,
     lease: &RuntimeTaskLease,
     outcome_path: &Path,
+    isolated_worktree: bool,
 ) -> String {
     let issue_id = IssueId::new(context.task_id.to_string()).ok();
     let graph = PlanGraph::from_git(&GitRepository::new(cwd), &context.plan_revision).ok();
@@ -399,8 +562,11 @@ fn build_prompt(
          Task description:\n{}\n\n\
          Latest checkpoint:\n{}\n\n\
          Recent execution events:\n{}\n\n\
-         Working directory: {}\n\n\
+         Working directory: {}\n{}\n\
          Complete this task directly in the repository. Make the changes needed for this task, verify them if you can, and finish with a short summary of what you changed and anything left unresolved.\n\n\
+         For external side effects that must run only once, run them through the AgentStride operations ledger:\n\
+         $AGENT_STRIDE_CLI op run <operation-id> -- <command...>\n\
+         Completed operations replay their stored output instead of running again. AGENT_STRIDE_RUN_ID and AGENT_STRIDE_TASK_ID are already set in the environment.\n\n\
          If you need to stop before completion, you may write a JSON object to this file (the runtime will read it):\n{}\n\
          Supported shapes include {{\"type\":\"checkpointed\",\"progress\":{{...}}}}, {{\"type\":\"failed\",\"kind\":\"transient\"|\"permanent\",\"message\":\"...\"}}, or {{\"type\":\"handed_off\",\"to_worker\":null,\"summary\":\"...\",\"artifacts\":\"...\",\"next_step\":\"...\"}}.\n\
          If you finish normally you do not need to write that file: exit code 0 means the task succeeded.\n",
@@ -413,6 +579,11 @@ fn build_prompt(
         checkpoint,
         recent_events,
         cwd.display(),
+        if isolated_worktree {
+            "This attempt runs in an isolated git worktree. Complete your changes there; the runtime records them on a named branch when the attempt finishes."
+        } else {
+            ""
+        },
         outcome_path.display(),
     )
 }

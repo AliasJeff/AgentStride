@@ -15,9 +15,9 @@ use crate::{
     cli::{
         AddArgs, CheckpointArgs, ClaimArgs, ClaimNextArgs, Cli, CloseArgs, Command, CompactArgs,
         ContextArgs, EventsArgs, HandoffArgs, HeartbeatArgs, ImportArgs, LeaseOwnerArgs, ListArgs,
-        PlanCommand, PrimeArgs, ReadyArgs, ReclaimArgs, RememberArgs, ReplayArgs, RestoreArgs,
-        RunArgs, RuntimeCommand, SetupArgs, ShowArgs, TokenArgs, UpArgs, UpdateArgs, WorkerCommand,
-        WorkerRunArgs,
+        OpCommand, OpRunArgs, PlanCommand, PrimeArgs, ReadyArgs, ReclaimArgs, RememberArgs,
+        ReplayArgs, RestoreArgs, RunArgs, RuntimeCommand, SetupArgs, ShowArgs, TokenArgs, UpArgs,
+        UpdateArgs, WorkerCommand, WorkerRunArgs,
     },
     domain::{Actor, IssueId, IssuePatch, Priority, Revision, Status},
     output::OutputMode,
@@ -29,7 +29,10 @@ use crate::{
         provider::OpenAiAgentWorker,
         token::RuntimeTaskToken,
     },
-    store::{CompactionCandidate, CompactionMetadata, RuntimeStateResult, Store},
+    store::{
+        CompactionCandidate, CompactionMetadata, OperationRecord, OperationStatus,
+        RuntimeStateResult, Store,
+    },
     supervisor::{SupervisorOptions, TickReport},
 };
 
@@ -506,6 +509,40 @@ impl App {
                             format!("fired timer; {} event(s)", result.events.len()),
                         )?;
                     }
+                    RuntimeCommand::Complete(args) => {
+                        let run_id = RunId::new(args.run_id)?;
+                        let state = store.runtime_state(&run_id)?;
+                        let command = RuntimeCommandInput::new(
+                            format!("complete-{run_id}-{}", state.history_version),
+                            CommandKind::CompleteRun { now: now()? },
+                        )?;
+                        let result = store.apply_runtime_command(&run_id, command)?;
+                        mode.print_json_or_human(
+                            &result,
+                            format!(
+                                "completed run {}; {} event(s)",
+                                result.state.run_id,
+                                result.events.len()
+                            ),
+                        )?;
+                    }
+                    RuntimeCommand::Fail(args) => {
+                        let run_id = RunId::new(args.run_id)?;
+                        let state = store.runtime_state(&run_id)?;
+                        let command = RuntimeCommandInput::new(
+                            format!("fail-{run_id}-{}", state.history_version),
+                            CommandKind::FailRun { now: now()? },
+                        )?;
+                        let result = store.apply_runtime_command(&run_id, command)?;
+                        mode.print_json_or_human(
+                            &result,
+                            format!(
+                                "failed run {}; {} event(s)",
+                                result.state.run_id,
+                                result.events.len()
+                            ),
+                        )?;
+                    }
                 }
                 Ok(())
             }
@@ -714,6 +751,20 @@ impl App {
                         })
                     })?;
                     crate::supervisor::run_forever(&workspace, store, options, binary)?;
+                }
+                Ok(())
+            }
+            Command::Op(args) => {
+                let (_, mut store) = open_existing_store(cli.workspace.as_deref())?;
+                match args.command {
+                    OpCommand::Run(args) => run_operation(&mut store, args, mode)?,
+                    OpCommand::List(args) => {
+                        let run_id = RunId::new(args.run)?;
+                        let task_id = args.task.map(TaskId::new).transpose()?;
+                        let operations =
+                            store.list_runtime_operations(&run_id, task_id.as_ref())?;
+                        mode.print_json_or_human(&operations, format_operation_list(&operations))?;
+                    }
                 }
                 Ok(())
             }
@@ -1513,6 +1564,7 @@ fn supervisor_options(args: UpArgs, json: bool, quiet: bool) -> SupervisorOption
         once: args.once,
         max_ticks: args.max_ticks,
         verify_every: args.verify_every,
+        worktree: args.worktree,
         json,
         quiet,
     }
@@ -1528,6 +1580,9 @@ fn format_tick_report(report: &TickReport) -> String {
     }
     if !report.timers_fired.is_empty() {
         parts.push(format!("fired {} timer(s)", report.timers_fired.len()));
+    }
+    if !report.finished.is_empty() {
+        parts.push(format!("finished {} run(s)", report.finished.len()));
     }
     if !report.verifications.is_empty() {
         let valid = report
@@ -1545,6 +1600,150 @@ fn format_tick_report(report: &TickReport) -> String {
     } else {
         format!("tick complete: {}", parts.join(", "))
     }
+}
+
+fn run_operation(store: &mut Store, args: OpRunArgs, mode: OutputMode) -> Result<(), AppError> {
+    let run_value = args
+        .run
+        .or_else(|| env::var("AGENT_STRIDE_RUN_ID").ok())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| AppError::InvalidArguments {
+            message: "operation requires --run or AGENT_STRIDE_RUN_ID".to_owned(),
+        })?;
+    let task_value = args
+        .task
+        .or_else(|| env::var("AGENT_STRIDE_TASK_ID").ok())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| AppError::InvalidArguments {
+            message: "operation requires --task or AGENT_STRIDE_TASK_ID".to_owned(),
+        })?;
+    let attempt = args.attempt.or_else(|| {
+        env::var("AGENT_STRIDE_ATTEMPT")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+    });
+    if args.command.is_empty() {
+        return Err(AppError::InvalidArguments {
+            message: "operation command must not be empty".to_owned(),
+        });
+    }
+    let run_id = RunId::new(run_value)?;
+    let task_id = TaskId::new(task_value)?;
+    let command_line = args.command.join(" ");
+    let started_at = now()?;
+    let record = store.begin_runtime_operation(
+        &run_id,
+        &task_id,
+        &args.operation_id,
+        attempt,
+        &command_line,
+        serde_json::json!({ "argv": args.command }),
+        &started_at,
+        args.retry_started,
+    )?;
+    if record.status == OperationStatus::Completed {
+        emit_operation_record(&record, mode)?;
+        return Ok(());
+    }
+
+    let output = std::process::Command::new(&args.command[0])
+        .args(&args.command[1..])
+        .output()
+        .map_err(|source| AppError::Io {
+            operation: "run operation command",
+            path: PathBuf::from(&args.command[0]),
+            source,
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_code = output.status.code().unwrap_or(-1);
+    let result = serde_json::json!({
+        "exit_code": exit_code,
+        "stdout": truncate_operation_output(&stdout),
+        "stderr": truncate_operation_output(&stderr),
+    });
+    let finished_at = now()?;
+    if output.status.success() {
+        let record = store.complete_runtime_operation(
+            &run_id,
+            &task_id,
+            &args.operation_id,
+            result,
+            &finished_at,
+        )?;
+        emit_operation_record(&record, mode)?;
+        Ok(())
+    } else {
+        let message = format!("operation command exited with {exit_code}");
+        let record = store.fail_runtime_operation(
+            &run_id,
+            &task_id,
+            &args.operation_id,
+            &message,
+            Some(result),
+            &finished_at,
+        )?;
+        if mode.is_json() {
+            if !mode.is_quiet() {
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            }
+        } else if !mode.is_quiet() {
+            if !stdout.is_empty() {
+                print!("{stdout}");
+            }
+            if !stderr.is_empty() {
+                eprint!("{stderr}");
+            }
+        }
+        Err(AppError::OperationFailed { exit_code, message })
+    }
+}
+
+fn emit_operation_record(record: &OperationRecord, mode: OutputMode) -> Result<(), AppError> {
+    if mode.is_json() {
+        if !mode.is_quiet() {
+            println!("{}", serde_json::to_string_pretty(record)?);
+        }
+        return Ok(());
+    }
+    if mode.is_quiet() {
+        return Ok(());
+    }
+    if let Some(result) = &record.result {
+        if let Some(stdout) = result.get("stdout").and_then(serde_json::Value::as_str) {
+            print!("{stdout}");
+        }
+        if let Some(stderr) = result.get("stderr").and_then(serde_json::Value::as_str) {
+            eprint!("{stderr}");
+        }
+    }
+    Ok(())
+}
+
+fn format_operation_list(operations: &[OperationRecord]) -> String {
+    operations
+        .iter()
+        .map(|record| {
+            format!(
+                "{} {} {} attempts={}",
+                record.task_id,
+                record.operation_id,
+                record.status.as_str(),
+                record.attempts
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn truncate_operation_output(value: &str) -> String {
+    const LIMIT: usize = 16 * 1024;
+    if value.chars().count() <= LIMIT {
+        return value.to_owned();
+    }
+    let mut truncated = value.chars().take(LIMIT).collect::<String>();
+    truncated.push_str("\n...[truncated]");
+    truncated
 }
 
 fn run_worker(
@@ -1583,7 +1782,8 @@ fn run_worker(
                 args.lease_seconds,
                 args.timeout_seconds,
                 args.model.clone(),
-            )?;
+            )?
+            .with_worktree(args.worktree);
             run_worker_loop(store, worker, actor, &args, mode)
         }
         "claude" => {
@@ -1593,7 +1793,8 @@ fn run_worker(
                 args.lease_seconds,
                 args.timeout_seconds,
                 args.model.clone(),
-            )?;
+            )?
+            .with_worktree(args.worktree);
             run_worker_loop(store, worker, actor, &args, mode)
         }
         "cli" => {
@@ -1610,7 +1811,8 @@ fn run_worker(
                 args.lease_seconds,
                 args.timeout_seconds,
                 &command,
-            )?;
+            )?
+            .with_worktree(args.worktree);
             run_worker_loop(store, worker, actor, &args, mode)
         }
         provider => Err(AppError::InvalidArguments {
@@ -2153,6 +2355,9 @@ pub enum AppError {
     #[error(transparent)]
     Supervisor(#[from] crate::supervisor::SupervisorError),
 
+    #[error("{message}")]
+    OperationFailed { exit_code: i32, message: String },
+
     #[error("ui server error: {message}")]
     Ui { message: String },
 
@@ -2183,6 +2388,7 @@ impl AppError {
             Self::AgentRunner(_) => "agent_runner_error",
             Self::AgentWorker(_) => "agent_worker_error",
             Self::Supervisor(_) => "supervisor_error",
+            Self::OperationFailed { .. } => "operation_failed",
             Self::Ui { .. } => "ui_error",
             Self::Domain(_) => "domain_error",
             Self::Time(_) => "time_error",
@@ -2208,6 +2414,7 @@ impl AppError {
             Self::AgentRunner(_) => 1,
             Self::AgentWorker(_) => 1,
             Self::Supervisor(_) => 1,
+            Self::OperationFailed { exit_code, .. } => (*exit_code).clamp(1, 255) as u8,
             Self::Ui { .. } => 1,
             Self::Replay { .. } => 1,
         }

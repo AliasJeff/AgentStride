@@ -117,6 +117,8 @@ pub enum Command {
     Runtime(RuntimeArgs),
     /// Interact with durable runtime task leases.
     Worker(WorkerArgs),
+    /// Record external side effects with idempotency keys.
+    Op(OpArgs),
     /// Reconcile a run against a committed plan revision.
     Reconcile(ReconcileArgs),
     /// Manage Git-backed plan revisions.
@@ -196,6 +198,10 @@ pub struct UpArgs {
     /// Verify run history every N ticks.
     #[arg(long, default_value_t = 10)]
     pub verify_every: u64,
+
+    /// Run each CLI agent attempt in an isolated git worktree.
+    #[arg(long)]
+    pub worktree: bool,
 }
 
 #[derive(Debug, Args)]
@@ -500,6 +506,10 @@ pub enum RuntimeCommand {
     Recover(RuntimeRecoverArgs),
     /// Fire a due persistent timer.
     Fire(RuntimeFireArgs),
+    /// Mark a quiescent run as completed.
+    Complete(RuntimeRunArgs),
+    /// Mark a run with failed tasks as failed.
+    Fail(RuntimeRunArgs),
 }
 
 #[derive(Debug, Args)]
@@ -645,6 +655,61 @@ pub struct WorkerRunArgs {
     /// Hand the task to a specific Worker after the current durable step.
     #[arg(long)]
     pub handoff_to: Option<String>,
+
+    /// Run the agent in an isolated git worktree for this attempt.
+    #[arg(long)]
+    pub worktree: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct OpArgs {
+    #[command(subcommand)]
+    pub command: OpCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OpCommand {
+    /// Execute a command at most once per operation identity.
+    Run(OpRunArgs),
+    /// List recorded operations for a run.
+    List(OpListArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct OpRunArgs {
+    /// Stable operation identifier within a task.
+    pub operation_id: String,
+
+    /// Run ID; defaults to AGENT_STRIDE_RUN_ID.
+    #[arg(long)]
+    pub run: Option<String>,
+
+    /// Task ID; defaults to AGENT_STRIDE_TASK_ID.
+    #[arg(long)]
+    pub task: Option<String>,
+
+    /// Attempt number; defaults to AGENT_STRIDE_ATTEMPT.
+    #[arg(long)]
+    pub attempt: Option<u32>,
+
+    /// Re-run an operation left in `started` state by a crashed attempt.
+    #[arg(long)]
+    pub retry_started: bool,
+
+    /// Command and arguments to execute.
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct OpListArgs {
+    /// Runtime run ID.
+    #[arg(long)]
+    pub run: String,
+
+    /// Optional runtime task ID filter.
+    #[arg(long)]
+    pub task: Option<String>,
 }
 
 #[derive(Debug, Args)]

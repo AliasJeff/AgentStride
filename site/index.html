@@ -1031,9 +1031,10 @@
         <h3><span class="en">Supervisor loop</span><span class="zh">Supervisor 循环</span></h3>
         <p>
           <span class="en"><code>as up</code> runs the control loop: reconcile plans, recover expired
-          leases, fire due timers, verify history, and restart worker processes that exit.</span>
+          leases, fire due timers, finish quiescent runs, verify history, and restart worker
+          processes that exit.</span>
           <span class="zh"><code>as up</code> 负责常驻控制循环：对齐计划、回收过期租约、触发到期定时器、
-          校验历史，并重启异常退出的 worker 进程。</span>
+          结束已无待办工作的 run、校验历史，并重启异常退出的 worker 进程。</span>
         </p>
       </div>
       <div class="feat">
@@ -1041,10 +1042,14 @@
         <h3><span class="en">Real agent workers</span><span class="zh">真实 agent worker</span></h3>
         <p>
           <span class="en"><code>as worker run</code> supports Codex, Claude, OpenAI, a deterministic fake
-          worker, or any CLI command. It sends lease heartbeats while the agent runs and maps exit
-          codes to transient or permanent failures.</span>
+          worker, or any CLI command. It sends lease heartbeats while the agent runs, maps exit
+          codes to transient or permanent failures, and can isolate each attempt in a git
+          worktree. <code>as op run</code> records side effects so retries replay the stored result
+          instead of running them twice.</span>
           <span class="zh"><code>as worker run</code> 支持 Codex、Claude、OpenAI、确定性 fake worker
-          或任意 CLI 命令。agent 运行期间持续续租，退出码会映射成可重试或永久失败。</span>
+          或任意 CLI 命令。agent 运行期间持续续租，退出码会映射成可重试或永久失败，并支持用 git
+          worktree 隔离每次 attempt。<code>as op run</code> 记录副作用，重试时直接回放已保存的结果，
+          不会重复执行。</span>
         </p>
       </div>
       <div class="feat">
@@ -1289,6 +1294,7 @@
     <div class="interfaces">
       <span><b>as up</b> · <span class="en">supervisor loop</span><span class="zh">supervisor 循环</span></span>
       <span><b>as worker</b> · <span class="en">codex / claude / cli</span><span class="zh">codex / claude / cli</span></span>
+      <span><b>as op</b> · <span class="en">idempotency ledger</span><span class="zh">幂等账本</span></span>
       <span><b>as</b> · <span class="en">cli + json</span><span class="zh">命令行 + JSON</span></span>
       <span><b>as mcp</b> · <span class="en">stdio mcp server</span><span class="zh">stdio MCP 服务器</span></span>
       <span><b>as ui</b> · <span class="en">read-only console</span><span class="zh">只读控制台</span></span>

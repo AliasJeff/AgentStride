@@ -295,6 +295,12 @@ pub enum CommandKind {
     ResumeRun {
         now: String,
     },
+    CompleteRun {
+        now: String,
+    },
+    FailRun {
+        now: String,
+    },
     ReconcilePlan {
         new_plan_revision: String,
         discovered: Vec<TaskId>,
@@ -399,6 +405,8 @@ pub enum EventKind {
     },
     RunPaused,
     RunResumed,
+    RunCompleted,
+    RunFailed,
     PlanRevisionActivated {
         old_plan_revision: String,
         new_plan_revision: String,
@@ -814,6 +822,8 @@ fn decide_kinds(
             require_run_status(state, RunStatus::Paused)?;
             Ok((now.clone(), vec![EventKind::RunResumed]))
         }
+        CommandKind::CompleteRun { now } => finish_run_events(state, now, false),
+        CommandKind::FailRun { now } => finish_run_events(state, now, true),
         CommandKind::ReconcilePlan {
             new_plan_revision,
             discovered,
@@ -1141,6 +1151,14 @@ fn apply_kind(state: &mut MutableState, event: &EventKind) -> Result<(), Runtime
             require_run_status(state, RunStatus::Paused)?;
             state.status = RunStatus::Running;
         }
+        EventKind::RunCompleted => {
+            require_running(state)?;
+            state.status = RunStatus::Completed;
+        }
+        EventKind::RunFailed => {
+            require_running(state)?;
+            state.status = RunStatus::Failed;
+        }
         EventKind::PlanRevisionActivated {
             old_plan_revision,
             new_plan_revision,
@@ -1255,6 +1273,56 @@ fn require_timestamp(value: &str) -> Result<(), RuntimeError> {
 
 fn require_running(state: &MutableState) -> Result<(), RuntimeError> {
     require_run_status(state, RunStatus::Running)
+}
+
+fn finish_run_events(
+    state: &MutableState,
+    now: &str,
+    expect_failed: bool,
+) -> Result<(String, Vec<EventKind>), RuntimeError> {
+    require_timestamp(now)?;
+    require_running(state)?;
+    if state
+        .tasks
+        .values()
+        .any(|task| !is_terminal_task_status(task.status))
+    {
+        return Err(RuntimeError::RunIncomplete {
+            run_id: state.run_id.to_string(),
+        });
+    }
+    if state.timers.values().any(|timer| !timer.fired) {
+        return Err(RuntimeError::RunTimersPending {
+            run_id: state.run_id.to_string(),
+        });
+    }
+    let has_failed = state
+        .tasks
+        .values()
+        .any(|task| task.status == TaskStatus::Failed);
+    if expect_failed && !has_failed {
+        return Err(RuntimeError::RunHasNoFailedTasks {
+            run_id: state.run_id.to_string(),
+        });
+    }
+    if !expect_failed && has_failed {
+        return Err(RuntimeError::RunHasFailedTasks {
+            run_id: state.run_id.to_string(),
+        });
+    }
+    let event = if expect_failed {
+        EventKind::RunFailed
+    } else {
+        EventKind::RunCompleted
+    };
+    Ok((now.to_owned(), vec![event]))
+}
+
+fn is_terminal_task_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Invalidated
+    )
 }
 
 fn require_run_status(state: &MutableState, expected: RunStatus) -> Result<(), RuntimeError> {
@@ -1391,6 +1459,18 @@ pub enum RuntimeError {
 
     #[error("invalid run transition from `{from:?}`; expected `{to:?}`")]
     InvalidRunTransition { from: RunStatus, to: RunStatus },
+
+    #[error("run `{run_id}` still has unfinished work")]
+    RunIncomplete { run_id: String },
+
+    #[error("run `{run_id}` still has pending timers")]
+    RunTimersPending { run_id: String },
+
+    #[error("run `{run_id}` has failed tasks")]
+    RunHasFailedTasks { run_id: String },
+
+    #[error("run `{run_id}` has no failed tasks")]
+    RunHasNoFailedTasks { run_id: String },
 
     #[error("invalid task `{task_id}` transition from `{from:?}`; expected `{to:?}`")]
     InvalidTaskTransition {
@@ -1913,5 +1993,132 @@ mod tests {
                 .expect("timer state")
                 .fired
         );
+    }
+    #[test]
+    fn complete_run_requires_all_tasks_terminal() {
+        let mut state = run();
+        start_and_schedule(&mut state);
+        let error = state
+            .handle(command(
+                "complete-run",
+                CommandKind::CompleteRun {
+                    now: "2026-09-29T00:00:10Z".to_owned(),
+                },
+            ))
+            .expect_err("run with active task must not complete");
+        assert!(matches!(error, RuntimeError::RunIncomplete { .. }));
+
+        state
+            .handle(command(
+                "claim",
+                CommandKind::ClaimTask {
+                    task_id: id("task-a"),
+                    attempt_id: attempt("attempt-1"),
+                    worker: actor("worker-a"),
+                    now: "2026-09-29T00:00:04Z".to_owned(),
+                },
+            ))
+            .expect("claim");
+        state
+            .handle(command(
+                "start-attempt",
+                CommandKind::StartAttempt {
+                    task_id: id("task-a"),
+                    attempt_id: attempt("attempt-1"),
+                    worker: actor("worker-a"),
+                    now: "2026-09-29T00:00:05Z".to_owned(),
+                },
+            ))
+            .expect("start attempt");
+        state
+            .handle(command(
+                "complete-task",
+                CommandKind::CompleteTask {
+                    task_id: id("task-a"),
+                    attempt_id: attempt("attempt-1"),
+                    worker: actor("worker-a"),
+                    result: json!({ "ok": true }),
+                    now: "2026-09-29T00:00:06Z".to_owned(),
+                },
+            ))
+            .expect("complete task");
+        let events = state
+            .handle(command(
+                "complete-run",
+                CommandKind::CompleteRun {
+                    now: "2026-09-29T00:00:10Z".to_owned(),
+                },
+            ))
+            .expect("complete run");
+        assert_eq!(events.len(), 1);
+        assert_eq!(state.status, RunStatus::Completed);
+        let again = state
+            .handle(command(
+                "complete-again",
+                CommandKind::CompleteRun {
+                    now: "2026-09-29T00:00:11Z".to_owned(),
+                },
+            ))
+            .expect_err("completed run cannot complete again");
+        assert!(matches!(again, RuntimeError::InvalidRunTransition { .. }));
+    }
+
+    #[test]
+    fn fail_run_requires_a_failed_task() {
+        let mut state = run();
+        start_and_schedule(&mut state);
+        state
+            .handle(command(
+                "claim",
+                CommandKind::ClaimTask {
+                    task_id: id("task-a"),
+                    attempt_id: attempt("attempt-1"),
+                    worker: actor("worker-a"),
+                    now: "2026-09-29T00:00:04Z".to_owned(),
+                },
+            ))
+            .expect("claim");
+        state
+            .handle(command(
+                "start-attempt",
+                CommandKind::StartAttempt {
+                    task_id: id("task-a"),
+                    attempt_id: attempt("attempt-1"),
+                    worker: actor("worker-a"),
+                    now: "2026-09-29T00:00:05Z".to_owned(),
+                },
+            ))
+            .expect("start attempt");
+        state
+            .handle(command(
+                "fail-task",
+                CommandKind::FailTask {
+                    task_id: id("task-a"),
+                    attempt_id: attempt("attempt-1"),
+                    worker: actor("worker-a"),
+                    error: "boom".to_owned(),
+                    now: "2026-09-29T00:00:06Z".to_owned(),
+                },
+            ))
+            .expect("fail task");
+        let error = state
+            .handle(command(
+                "complete-run",
+                CommandKind::CompleteRun {
+                    now: "2026-09-29T00:00:10Z".to_owned(),
+                },
+            ))
+            .expect_err("run with failed task must fail instead");
+        assert!(matches!(error, RuntimeError::RunHasFailedTasks { .. }));
+        let events = state
+            .handle(command(
+                "fail-run",
+                CommandKind::FailRun {
+                    now: "2026-09-29T00:00:10Z".to_owned(),
+                },
+            ))
+            .expect("fail run");
+        assert_eq!(events.len(), 1);
+        assert_eq!(state.status, RunStatus::Failed);
     }
 }

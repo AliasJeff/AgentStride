@@ -1,5 +1,7 @@
 mod common;
 
+use std::process::Command;
+
 use common::Project;
 
 fn start_run(project: &Project, run_id: &str, revision: &str) {
@@ -188,6 +190,118 @@ fn cli_agent_prompt_carries_task_context() {
         prompt.contains("write the launch checklist"),
         "prompt should include task title: {prompt}"
     );
+    assert!(
+        prompt.contains("op run"),
+        "prompt should describe the operations ledger: {prompt}"
+    );
     let env = std::fs::read_to_string(&env_file).expect("captured env");
     assert_eq!(env.trim(), format!("prompt-run|{task}"));
+}
+
+#[test]
+fn cli_agent_worktree_isolates_changes_on_a_branch() {
+    let project = Project::new();
+    let task = project.add("write artifact");
+    let revision = project.commit_plan("worktree plan");
+    start_run(&project, "worktree-run", &revision);
+
+    let command = write_script(
+        &project,
+        "worktree-agent.sh",
+        "#!/bin/sh\nprintf 'hello from worktree\\n' > hello.txt\necho worktree agent done\n",
+    );
+    let result = project.json(&[
+        "worker",
+        "run",
+        "--worker",
+        "worktree-worker",
+        "--provider",
+        "cli",
+        "--agent-cmd",
+        &command,
+        "--worktree",
+        "--json",
+    ]);
+    assert_eq!(result["type"], "completed");
+    let state = project.state("worktree-run");
+    assert_eq!(state["tasks"][&task]["status"], "succeeded");
+
+    let events = project.events("worktree-run");
+    let completed = events
+        .iter()
+        .find(|event| event["kind"]["type"] == "task_succeeded")
+        .expect("task completed event");
+    let worktree = &completed["kind"]["result"]["worktree"];
+    assert_eq!(worktree["isolated"], true);
+    let branch = worktree["branch"].as_str().expect("branch");
+    assert!(branch.starts_with("agent-stride/"));
+    assert!(
+        !project.root().join("hello.txt").exists(),
+        "isolated changes must not leak into the main working tree"
+    );
+
+    let shown = Command::new("git")
+        .args(["show", &format!("{branch}:hello.txt")])
+        .current_dir(project.root())
+        .output()
+        .expect("git show");
+    assert!(
+        shown.status.success(),
+        "branch should contain the agent file: {}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout),
+        "hello from worktree\n"
+    );
+
+    let worktrees = project.workspace().join("worktrees");
+    if worktrees.exists() {
+        let entries = std::fs::read_dir(&worktrees)
+            .expect("worktrees dir")
+            .count();
+        assert_eq!(entries, 0, "completed worktree should be cleaned up");
+    }
+}
+
+#[test]
+fn failed_worktree_attempt_keeps_worktree_for_inspection() {
+    let project = Project::new();
+    let task = project.add("failing worktree task");
+    let revision = project.commit_plan("failing worktree plan");
+    start_run(&project, "worktree-fail-run", &revision);
+
+    let command = write_script(
+        &project,
+        "failing-worktree-agent.sh",
+        "#!/bin/sh\nprintf 'debug info\\n' > debug.txt\necho 'fatal: invalid state' >&2\nexit 1\n",
+    );
+    let result = project.json(&[
+        "worker",
+        "run",
+        "--worker",
+        "worktree-worker",
+        "--provider",
+        "cli",
+        "--agent-cmd",
+        &command,
+        "--worktree",
+        "--json",
+    ]);
+    assert_eq!(result["type"], "failed");
+    let state = project.state("worktree-fail-run");
+    assert_eq!(state["tasks"][&task]["status"], "failed");
+    assert!(
+        !project.root().join("debug.txt").exists(),
+        "failed worktree changes must stay isolated"
+    );
+    let worktree_path = project
+        .workspace()
+        .join("worktrees")
+        .join(format!("worktree-fail-run-{task}-a1"));
+    assert!(
+        worktree_path.join("debug.txt").exists(),
+        "failed worktree should be kept for inspection at {}",
+        worktree_path.display()
+    );
 }

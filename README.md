@@ -58,8 +58,9 @@ Run -> Durable Task -> Worker Attempt
   state, including diamond and fan-in dependencies, so independent branches
   can run concurrently under separate leases.
 - The **supervisor** (`as up`) runs the control loop. It reconciles plans,
-  recovers expired leases, fires due timers, verifies history, and keeps a
-  pool of worker processes alive while forwarding any approved plan revisions.
+  recovers expired leases, fires due timers, finishes quiescent runs as
+  completed or failed, verifies history, and keeps a pool of worker processes
+  alive while forwarding any approved plan revisions.
 - The **reconciler** compares the current revision to the run and computes
   discovered, ready, invalidated, and superseded work. Completed tasks are
   never silently rerun when the plan changes.
@@ -115,6 +116,29 @@ this mode when it spawns worker processes. While an external agent runs, the
 worker refreshes its lease on a timer, so a long task does not expire while
 the agent is still thinking. If the lease is lost, the worker kills the agent
 process and stops.
+
+For isolated changes, pass `--worktree`. Each attempt then runs in its own git
+worktree checked out at the plan revision. When the attempt completes, the
+worker commits the changes to a branch named
+`agent-stride/<run>/<task>-a<attempt>`, records the branch and commit in the
+task result, and removes the worktree. Failed attempts leave their worktree in
+place for inspection. Worktree branches are not merged automatically, so
+review or integrate them explicitly.
+
+For external side effects that must run only once, use the operations ledger:
+
+```bash
+as op run deploy-1 --run <run-id> --task <task-id> -- ./deploy.sh
+```
+
+The ledger records each operation under `(run, task, operation_id)`. A
+completed operation replays its stored stdout and exit code without running
+the command again. A failed operation can retry. An operation left in the
+`started` state by a crashed attempt is treated as ambiguous and requires
+`--retry-started` before it runs again. Workers set `AGENT_STRIDE_RUN_ID`,
+`AGENT_STRIDE_TASK_ID`, `AGENT_STRIDE_ATTEMPT`, and `AGENT_STRIDE_CLI` in the
+agent environment, and the generated prompt tells the agent how to use the
+ledger.
 
 ## Demos
 
@@ -174,7 +198,10 @@ attempt lifecycle, and the event panel streams the append-only log.
   management, automatic reconcile, lease recovery, timer firing, and optional
   history verification.
 - **Worker (`as worker run`, `--loop`)**: durable task execution with fake,
-  OpenAI, Codex, Claude, and generic CLI providers.
+  OpenAI, Codex, Claude, and generic CLI providers, optional per-attempt git
+  worktrees, and lease heartbeats.
+- **Operations ledger (`as op run`, `as op list`)**: idempotency records for
+  external side effects, keyed by run, task, and operation ID.
 - **MCP (`as mcp`)**: a local stdio MCP server for agent integration.
 - **Web console (`as ui`)**: read-only replay of a run.
 - **Deterministic evaluator (`as-eval`)**: exercises chains, diamonds,

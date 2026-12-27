@@ -61,7 +61,9 @@ fn supervisor_discovers_and_schedules_work_across_waves() {
     let report = project.json(&["up", "--once", "--json"]);
     assert_eq!(report["errors"].as_array().expect("errors").len(), 0);
     assert_eq!(report["verifications"][0]["valid"], true);
+    assert_eq!(report["finished"][0]["status"], "completed");
     let state = project.state("wave-run");
+    assert_eq!(state["status"], "completed");
     assert_eq!(state["tasks"][&root]["status"], "succeeded");
     assert_eq!(state["tasks"][&dependent]["status"], "succeeded");
 }
@@ -130,6 +132,7 @@ fn supervisor_recovers_expired_lease_and_fires_due_timer() {
     assert_eq!(report["errors"].as_array().expect("errors").len(), 0);
     assert_eq!(report["verifications"][0]["valid"], true);
     let state = project.state("recover-run");
+    assert_eq!(state["status"], "completed");
     assert_eq!(state["tasks"][&task]["status"], "succeeded");
 }
 
@@ -224,6 +227,7 @@ fn supervisor_auto_activates_approved_plan_proposal() {
     let report = project.json(&["up", "--once", "--json"]);
     assert_eq!(report["verifications"][0]["valid"], true);
     let state = project.state("evolve-run");
+    assert_eq!(state["status"], "completed");
     assert_eq!(state["tasks"][&second]["status"], "succeeded");
 }
 
@@ -341,6 +345,7 @@ fn supervisor_runs_cli_agent_with_retry_timer() {
         "30",
         "--verify-every",
         "5",
+        "--worktree",
     ]);
     assert!(
         output.status.success(),
@@ -351,23 +356,37 @@ fn supervisor_runs_cli_agent_with_retry_timer() {
 
     let state = project.state("agent-run");
     assert_eq!(state["tasks"][&task]["status"], "succeeded");
+    assert_eq!(state["status"], "completed");
     assert_eq!(
         std::fs::read_to_string(&counter).expect("counter").trim(),
         "2",
         "the stub agent should have been invoked twice"
     );
-    let report = project.json(&["up", "--once", "--json"]);
-    assert_eq!(report["verifications"][0]["valid"], true);
 
     let events = project.events("agent-run");
-    let summary = events
+    assert!(
+        events
+            .iter()
+            .any(|event| event["kind"]["type"] == "run_completed"),
+        "supervisor should finish a quiescent run"
+    );
+    let completed = events
         .iter()
         .find(|event| event["kind"]["type"] == "task_succeeded")
-        .and_then(|event| event["kind"]["result"]["summary"].as_str())
+        .expect("task_succeeded event");
+    let summary = completed["kind"]["result"]["summary"]
+        .as_str()
         .unwrap_or_default();
     assert!(
         summary.contains("stub agent completed task"),
         "unexpected summary: {summary}"
+    );
+    assert_eq!(completed["kind"]["result"]["worktree"]["isolated"], true);
+    assert!(
+        completed["kind"]["result"]["worktree"]["branch"]
+            .as_str()
+            .expect("branch")
+            .starts_with("agent-stride/")
     );
     let mut artifacts = std::fs::read_dir(project.workspace().join("agents"))
         .expect("agents dir")
@@ -427,4 +446,103 @@ fn supervisor_rejects_invalid_options() {
     assert!(!output.status.success());
     let output = project.run(&["up", "--once", "--provider", "cli"]);
     assert!(!output.status.success());
+}
+
+#[test]
+fn supervisor_marks_a_run_failed_when_a_task_permanently_fails() {
+    let project = Project::new();
+    let task = project.add("doomed task");
+    let revision = project.commit_plan("doomed plan");
+    project.json(&[
+        "runtime",
+        "start",
+        "failed-run",
+        "--plan",
+        &revision,
+        "--json",
+    ]);
+
+    let script = project.root().join("doomed-agent.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho 'fatal: configuration is invalid' >&2\nexit 1\n",
+    )
+    .expect("write doomed script");
+    let agent_cmd = format!("sh '{}'", script.display());
+    let output = project.run(&[
+        "up",
+        "--workers",
+        "1",
+        "--provider",
+        "cli",
+        "--agent-cmd",
+        &agent_cmd,
+        "--tick-ms",
+        "100",
+        "--max-ticks",
+        "20",
+        "--verify-every",
+        "5",
+    ]);
+    assert!(
+        output.status.success(),
+        "supervisor failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let state = project.state("failed-run");
+    assert_eq!(state["tasks"][&task]["status"], "failed");
+    assert_eq!(state["status"], "failed");
+    let events = project.events("failed-run");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["kind"]["type"] == "run_failed"),
+        "supervisor should fail a run with failed tasks"
+    );
+}
+
+#[test]
+fn runtime_complete_cli_requires_terminal_tasks() {
+    let project = Project::new();
+    let task = project.add("manual completion task");
+    let revision = project.commit_plan("manual complete plan");
+    project.json(&[
+        "runtime",
+        "start",
+        "manual-run",
+        "--plan",
+        &revision,
+        "--json",
+    ]);
+    project.json(&["up", "--once", "--json"]);
+
+    let early = project.run(&["runtime", "complete", "manual-run", "--json"]);
+    assert!(
+        !early.status.success(),
+        "run with active work must not complete"
+    );
+
+    let worker = project.json(&[
+        "worker",
+        "run",
+        "--worker",
+        "w1",
+        "--provider",
+        "fake",
+        "--json",
+    ]);
+    assert_eq!(worker["type"], "completed");
+    let state = project.state("manual-run");
+    assert_eq!(state["tasks"][&task]["status"], "succeeded");
+    assert_eq!(state["status"], "running");
+
+    let result = project.json(&["runtime", "complete", "manual-run", "--json"]);
+    assert_eq!(result["state"]["status"], "completed");
+    let events = project.events("manual-run");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["kind"]["type"] == "run_completed")
+    );
 }

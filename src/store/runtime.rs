@@ -1554,6 +1554,8 @@ fn event_parts(kind: &EventKind) -> Result<EventMetadata, StoreError> {
         EventKind::TimerFired { .. } => ("timer_fired", None, None, None),
         EventKind::RunPaused => ("run_paused", None, None, None),
         EventKind::RunResumed => ("run_resumed", None, None, None),
+        EventKind::RunCompleted => ("run_completed", None, None, None),
+        EventKind::RunFailed => ("run_failed", None, None, None),
         EventKind::PlanRevisionActivated { .. } => ("plan_revision_activated", None, None, None),
         EventKind::TaskInvalidated { task_id, .. } => {
             ("task_invalidated", Some(task_id.to_string()), None, None)
@@ -1622,6 +1624,8 @@ fn event_type_for(kind: &EventKind) -> String {
         EventKind::TimerFired { .. } => "timer_fired",
         EventKind::RunPaused => "run_paused",
         EventKind::RunResumed => "run_resumed",
+        EventKind::RunCompleted => "run_completed",
+        EventKind::RunFailed => "run_failed",
         EventKind::PlanRevisionActivated { .. } => "plan_revision_activated",
         EventKind::TaskInvalidated { .. } => "task_invalidated",
         EventKind::TaskSuperseded { .. } => "task_superseded",

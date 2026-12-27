@@ -16,7 +16,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     plan::{ReconcileRunError, reconcile_run},
-    runtime::{RunId, RunStatus, RuntimeError, TaskStatus},
+    runtime::{Command as RuntimeCommand, CommandKind, RunId, RunStatus, RuntimeError, TaskStatus},
     store::{RuntimeVerification, Store, StoreError},
 };
 
@@ -39,6 +39,7 @@ pub struct SupervisorOptions {
     pub once: bool,
     pub max_ticks: u64,
     pub verify_every: u64,
+    pub worktree: bool,
     pub json: bool,
     pub quiet: bool,
 }
@@ -63,6 +64,7 @@ impl Default for SupervisorOptions {
             once: false,
             max_ticks: 0,
             verify_every: 10,
+            worktree: false,
             json: false,
             quiet: false,
         }
@@ -77,6 +79,13 @@ pub struct ReconcileAction {
     pub events: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFinish {
+    pub run_id: String,
+    pub status: String,
+    pub events: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TickReport {
     pub tick: u64,
@@ -84,6 +93,7 @@ pub struct TickReport {
     pub recovered: Vec<String>,
     pub reconciled: Vec<ReconcileAction>,
     pub timers_fired: Vec<String>,
+    pub finished: Vec<RunFinish>,
     pub verifications: Vec<RuntimeVerification>,
     pub errors: Vec<String>,
 }
@@ -93,6 +103,7 @@ impl TickReport {
         self.recovered.is_empty()
             && self.reconciled.is_empty()
             && self.timers_fired.is_empty()
+            && self.finished.is_empty()
             && self.errors.is_empty()
     }
 }
@@ -370,16 +381,89 @@ pub fn control_tick(
         Err(error) => report.errors.push(format!("list timers: {error}")),
     }
 
+    finish_runs(store, &active_runs, now, &mut report);
+
     if verify {
-        for run_id in &active_runs {
-            match store.verify_runtime_state(run_id) {
-                Ok(verification) => report.verifications.push(verification),
-                Err(error) => report.errors.push(format!("verify {run_id}: {error}")),
+        match store.list_runtime_runs() {
+            Ok(runs) => {
+                for summary in runs {
+                    if let Some(filter) = options.run_filter.as_deref()
+                        && summary.run_id.as_str() != filter
+                    {
+                        continue;
+                    }
+                    match store.verify_runtime_state(&summary.run_id) {
+                        Ok(verification) => report.verifications.push(verification),
+                        Err(error) => report
+                            .errors
+                            .push(format!("verify {}: {error}", summary.run_id)),
+                    }
+                }
             }
+            Err(error) => report.errors.push(format!("list runs for verify: {error}")),
         }
     }
 
     report
+}
+
+fn finish_runs(store: &mut Store, active_runs: &[RunId], now: &str, report: &mut TickReport) {
+    for run_id in active_runs {
+        let state = match store.runtime_state(run_id) {
+            Ok(state) => state,
+            Err(error) => {
+                report.errors.push(format!("finish {run_id}: {error}"));
+                continue;
+            }
+        };
+        if state.status != RunStatus::Running {
+            continue;
+        }
+        let unfinished = state.tasks.values().any(|task| {
+            !matches!(
+                task.status,
+                TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Invalidated
+            )
+        });
+        if unfinished || state.timers.values().any(|timer| !timer.fired) {
+            continue;
+        }
+        let failed = state
+            .tasks
+            .values()
+            .any(|task| task.status == TaskStatus::Failed);
+        let (kind, status) = if failed {
+            (
+                CommandKind::FailRun {
+                    now: now.to_owned(),
+                },
+                "failed",
+            )
+        } else {
+            (
+                CommandKind::CompleteRun {
+                    now: now.to_owned(),
+                },
+                "completed",
+            )
+        };
+        let command =
+            match RuntimeCommand::new(format!("finish-{run_id}-{}", state.history_version), kind) {
+                Ok(command) => command,
+                Err(error) => {
+                    report.errors.push(format!("finish {run_id}: {error}"));
+                    continue;
+                }
+            };
+        match store.apply_runtime_command(run_id, command) {
+            Ok(result) => report.finished.push(RunFinish {
+                run_id: run_id.to_string(),
+                status: status.to_owned(),
+                events: result.events.len(),
+            }),
+            Err(error) => report.errors.push(format!("finish {run_id}: {error}")),
+        }
+    }
 }
 
 fn print_report(report: &TickReport, options: &SupervisorOptions) {
@@ -411,6 +495,9 @@ fn print_report(report: &TickReport, options: &SupervisorOptions) {
     }
     for timer in &report.timers_fired {
         println!("[supervisor] fired timer {timer}");
+    }
+    for finish in &report.finished {
+        println!("[supervisor] run {} is {}", finish.run_id, finish.status);
     }
     for verification in &report.verifications {
         if !verification.valid {
@@ -569,6 +656,9 @@ fn spawn_worker(
     }
     if let Some(agent_cmd) = &options.agent_cmd {
         command.arg("--agent-cmd").arg(agent_cmd);
+    }
+    if options.worktree {
+        command.arg("--worktree");
     }
     #[cfg(unix)]
     unsafe {

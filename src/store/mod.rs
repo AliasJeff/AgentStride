@@ -8,6 +8,7 @@ mod journal;
 mod memories;
 mod messages;
 mod migrations;
+mod operations;
 mod plan;
 mod ready;
 mod runtime;
@@ -24,6 +25,7 @@ pub use issues::EpicSummary;
 pub use journal::{JournalEvent, JournalPage, SnapshotImportResult};
 pub use memories::{Memory, MemoryGovernance};
 pub use messages::Message;
+pub use operations::{OperationRecord, OperationStatus};
 pub use runtime::{
     DueRuntimeTimer, RuntimeEventPage, RuntimeRecoveryReport, RuntimeRunSummary,
     RuntimeStateResult, RuntimeTaskLease, RuntimeVerification,
@@ -128,6 +130,18 @@ pub enum StoreError {
 
     #[error("runtime timer `{timer_id}` changed concurrently")]
     RuntimeTimerConflict { timer_id: String },
+
+    #[error("runtime operation `{operation_id}` is already {status}")]
+    OperationConflict {
+        operation_id: String,
+        status: String,
+    },
+
+    #[error("runtime operation `{operation_id}` was not found")]
+    OperationNotFound { operation_id: String },
+
+    #[error("invalid runtime operation: {message}")]
+    InvalidOperation { message: String },
 
     #[error("invalid plan proposal: {message}")]
     InvalidPlanProposal { message: String },

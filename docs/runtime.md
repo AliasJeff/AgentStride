@@ -128,14 +128,17 @@ branch that bypasses the join and feeds the release directly.
 
 ## Supervisor
 
-`as up` is the resident control loop for local runs. Each tick does four
+`as up` is the resident control loop for local runs. Each tick does five
 things:
 
 1. recover expired leases for running runs;
 2. reconcile a run when it has no tasks, has pending tasks, or has an approved
    plan proposal based on the current revision;
 3. fire pending timers whose `fire_at` has passed;
-4. verify history on demand.
+4. finish a run once every task is terminal and no timer is pending: it
+   becomes `completed` when all tasks succeeded or were invalidated, and
+   `failed` when any task failed;
+5. verify history on demand.
 
 It also spawns and supervises worker processes (`as worker run --loop`) and
 restarts them if they exit. Worker processes run in their own process groups,
@@ -174,3 +177,37 @@ The adapter maps exit codes and output into `AgentOutcome` values:
 - other non-zero exits become permanent failures;
 - if the agent writes a JSON outcome to `AGENT_STRIDE_OUTCOME_FILE`, that value
   is used instead of the exit-code mapping.
+
+## Operations ledger
+
+External side effects cannot be rolled back by SQLite. To prevent a retry from
+running the same effect twice, the runtime keeps a `runtime_operations` table
+keyed by `(run_id, task_id, operation_id)`.
+
+`as op run <operation_id> -- <command...>` records the start of an operation,
+runs the command, then records its result. The record is one of `started`,
+`completed`, or `failed`:
+
+- `completed`: the command is not run again; the stored stdout, stderr, and
+  exit code are replayed;
+- `failed`: the next call runs the command again and increments `attempts`;
+- `started`: a previous attempt stopped before recording an outcome. The
+  caller must pass `--retry-started` to acknowledge that the effect may be
+  idempotent or already applied.
+
+The CLI reads `AGENT_STRIDE_RUN_ID`, `AGENT_STRIDE_TASK_ID`, and
+`AGENT_STRIDE_ATTEMPT` when explicit flags are omitted. `as op list --run
+<run>` lists recorded operations.
+
+## Worktree isolation
+
+Passing `--worktree` to `as worker run` or `as up` runs each CLI agent attempt
+in its own git worktree under `.agent-stride/worktrees/`, checked out at the
+plan revision. A completed attempt commits any pending changes, updates the
+branch `agent-stride/<run>/<task>-a<attempt>`, stores the branch and commit in
+the task result under `worktree`, and removes the worktree directory. Failed or
+non-terminal attempts keep the worktree on disk for inspection.
+
+The branch is not merged automatically. Dependent tasks start from the plan
+revision, so they do not see another attempt's branch unless it is integrated
+first.
