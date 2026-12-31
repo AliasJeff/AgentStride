@@ -137,7 +137,8 @@ things:
 3. fire pending timers whose `fire_at` has passed;
 4. finish a run once every task is terminal and no timer is pending: it
    becomes `completed` when all tasks succeeded or were invalidated, and
-   `failed` when any task failed;
+   `failed` when any task failed. A run that is at rest with pending work that
+   can never become ready is failed by the reconcile in step 2;
 5. verify history on demand.
 
 It also spawns and supervises worker processes (`as worker run --loop`) and
@@ -202,12 +203,17 @@ The CLI reads `AGENT_STRIDE_RUN_ID`, `AGENT_STRIDE_TASK_ID`, and
 ## Worktree isolation
 
 Passing `--worktree` to `as worker run` or `as up` runs each CLI agent attempt
-in its own git worktree under `.agent-stride/worktrees/`, checked out at the
-plan revision. A completed attempt commits any pending changes, updates the
-branch `agent-stride/<run>/<task>-a<attempt>`, stores the branch and commit in
-the task result under `worktree`, and removes the worktree directory. Failed or
-non-terminal attempts keep the worktree on disk for inspection.
+in its own git worktree under `.agent-stride/worktrees/`. The worktree is a
+cache of a commit:
 
-The branch is not merged automatically. Dependent tasks start from the plan
-revision, so they do not see another attempt's branch unless it is integrated
-first.
+- a first attempt starts at the plan revision, with the commits of its direct
+  dependencies merged in;
+- a checkpoint or a handoff commits the changes and records the commit, and the
+  next step or attempt goes on from there;
+- a completed attempt commits, stores the branch and commit in the task result
+  under `worktree`, and removes the directory;
+- a failed attempt keeps its worktree on disk for inspection.
+
+The branch is `agent-stride/<run>/<task>-a<attempt>`. Upstream commits that
+conflict fail the task and name the files. The last branch of a run is not
+merged into yours.

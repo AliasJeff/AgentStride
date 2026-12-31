@@ -118,12 +118,13 @@ the agent is still thinking. If the lease is lost, the worker kills the agent
 process and stops.
 
 For isolated changes, pass `--worktree`. Each attempt then runs in its own git
-worktree checked out at the plan revision. When the attempt completes, the
-worker commits the changes to a branch named
-`agent-stride/<run>/<task>-a<attempt>`, records the branch and commit in the
-task result, and removes the worktree. Failed attempts leave their worktree in
-place for inspection. Worktree branches are not merged automatically, so
-review or integrate them explicitly.
+worktree. It starts from the plan revision with the commits of the tasks it
+depends on merged in, or from its own latest checkpoint. A checkpoint, a
+handoff, and a completion each commit the changes to a branch named
+`agent-stride/<run>/<task>-a<attempt>`, so work survives the process that did
+it. If upstream commits conflict, the task fails and names the files. Failed
+attempts leave their worktree in place for inspection. Merging the last branch
+into yours is up to you.
 
 For external side effects that must run only once, use the operations ledger:
 
@@ -225,6 +226,8 @@ correctness and behavior, not production-scale performance claims.
 - [Architecture](docs/architecture.md)
 - [Runtime model](docs/runtime.md)
 - [Development and verification](docs/development.md)
+- [Design highlights](docs/design-highlights.md) (Chinese)
+- [Known issues](docs/known-issues.md) (Chinese)
 
 ## License
 
