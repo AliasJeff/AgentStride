@@ -2,20 +2,16 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-#[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
-    plan::{ReconcileRunError, reconcile_run},
+    plan::{PlanReader, ReconcileRunError, reconcile_run},
+    process,
     runtime::{Command as RuntimeCommand, CommandKind, RunId, RunStatus, RuntimeError, TaskStatus},
     store::{RuntimeVerification, Store, StoreError},
 };
@@ -191,7 +187,8 @@ pub fn run_once(
 ) -> Result<TickReport, SupervisorError> {
     validate_options(options)?;
     let now = now_rfc3339()?;
-    Ok(control_tick(workspace, store, options, 1, &now, true))
+    let mut plans = PlanReader::new(workspace);
+    Ok(control_tick(&mut plans, store, options, 1, &now, true))
 }
 
 pub fn run_forever(
@@ -201,20 +198,21 @@ pub fn run_forever(
     binary: PathBuf,
 ) -> Result<(), SupervisorError> {
     validate_options(&options)?;
-    install_signal_handlers();
+    process::listen_for_stop();
+    let mut plans = PlanReader::new(workspace);
     let mut pool = WorkerPool::spawn(&binary, workspace, &options)?;
     let mut tick: u64 = 0;
     loop {
         tick = tick.saturating_add(1);
         let now = now_rfc3339()?;
         let verify = options.verify_every > 0 && tick.is_multiple_of(options.verify_every);
-        let report = control_tick(workspace, &mut store, &options, tick, &now, verify);
+        let report = control_tick(&mut plans, &mut store, &options, tick, &now, verify);
         print_report(&report, &options);
         pool.supervise(&binary, workspace, &options);
         if options.max_ticks > 0 && tick >= options.max_ticks {
             break;
         }
-        if shutdown_requested() {
+        if process::stop_requested() {
             break;
         }
         thread::sleep(Duration::from_millis(options.tick_ms));
@@ -222,38 +220,8 @@ pub fn run_forever(
     Ok(())
 }
 
-#[cfg(unix)]
-static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
-#[cfg(unix)]
-extern "C" fn handle_shutdown(_signal: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
-#[cfg(unix)]
-fn install_signal_handlers() {
-    let handler = handle_shutdown as *const () as usize;
-    unsafe {
-        libc::signal(libc::SIGINT, handler);
-        libc::signal(libc::SIGTERM, handler);
-    }
-}
-
-#[cfg(not(unix))]
-fn install_signal_handlers() {}
-
-#[cfg(unix)]
-fn shutdown_requested() -> bool {
-    SHUTDOWN.load(Ordering::SeqCst)
-}
-
-#[cfg(not(unix))]
-fn shutdown_requested() -> bool {
-    false
-}
-
 pub fn control_tick(
-    workspace: &Path,
+    plans: &mut PlanReader,
     store: &mut Store,
     options: &SupervisorOptions,
     tick: u64,
@@ -286,7 +254,12 @@ pub fn control_tick(
         let run_id = summary.run_id.clone();
         active_runs.push(run_id.clone());
 
-        match store.recover_expired_runtime_tasks(&run_id, now, options.retry_delay_seconds) {
+        match store.recover_expired_runtime_tasks(
+            &run_id,
+            now,
+            options.retry_delay_seconds,
+            options.retry_max_attempts,
+        ) {
             Ok(recovery) => {
                 for task in recovery.recovered {
                     report.recovered.push(format!("{run_id}/{task}"));
@@ -331,15 +304,14 @@ pub fn control_tick(
         }
 
         if let Some((revision, reason)) = target {
-            match reconcile_run(
-                workspace,
-                store,
-                &run_id,
-                &revision,
-                &reason,
-                Vec::new(),
-                now,
-            ) {
+            match reconcile_run(plans, store, &run_id, &revision, Vec::new(), now) {
+                Ok(result) if result.state.status == RunStatus::Failed => {
+                    report.finished.push(RunFinish {
+                        run_id: run_id.to_string(),
+                        status: "failed".to_owned(),
+                        events: result.events.len(),
+                    });
+                }
                 Ok(result) => report.reconciled.push(ReconcileAction {
                     run_id: run_id.to_string(),
                     revision,
@@ -419,12 +391,7 @@ fn finish_runs(store: &mut Store, active_runs: &[RunId], now: &str, report: &mut
         if state.status != RunStatus::Running {
             continue;
         }
-        let unfinished = state.tasks.values().any(|task| {
-            !matches!(
-                task.status,
-                TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Invalidated
-            )
-        });
+        let unfinished = state.tasks.values().any(|task| !task.status.is_terminal());
         if unfinished || state.timers.values().any(|timer| !timer.fired) {
             continue;
         }
@@ -512,9 +479,40 @@ fn print_report(report: &TickReport, options: &SupervisorOptions) {
     }
 }
 
+/// A worker that lived this long was working: its exit is not one of a row.
+const WORKER_SETTLED: Duration = Duration::from_secs(10);
+const WORKER_RESTART_CEILING: Duration = Duration::from_secs(30);
+/// How long workers get to hand their tasks back before they are killed.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(2);
+
 struct WorkerSlot {
     index: usize,
     child: Option<Child>,
+    started_at: Instant,
+    /// Exits in a row that came right after a start.
+    quick_exits: u32,
+}
+
+impl WorkerSlot {
+    /// A worker that died is replaced at once; one that keeps dying waits
+    /// twice as long each time.
+    fn restart_delay(&self) -> Duration {
+        match self.quick_exits {
+            0 | 1 => Duration::ZERO,
+            exits => Duration::from_millis(250)
+                .saturating_mul(1 << (exits - 1).min(16))
+                .min(WORKER_RESTART_CEILING),
+        }
+    }
+
+    fn note_exit(&mut self) {
+        self.child = None;
+        self.quick_exits = if self.started_at.elapsed() < WORKER_SETTLED {
+            self.quick_exits.saturating_add(1)
+        } else {
+            1
+        };
+    }
 }
 
 struct WorkerPool {
@@ -527,52 +525,46 @@ impl WorkerPool {
         workspace: &Path,
         options: &SupervisorOptions,
     ) -> Result<Self, SupervisorError> {
-        let mut slots = Vec::with_capacity(options.workers);
+        // Filled one by one: if a later worker does not start, dropping the
+        // pool stops the earlier ones.
+        let mut pool = Self { slots: Vec::new() };
         for index in 0..options.workers {
             let child = spawn_worker(binary, workspace, options, index)?;
-            slots.push(WorkerSlot {
+            pool.slots.push(WorkerSlot {
                 index,
                 child: Some(child),
+                started_at: Instant::now(),
+                quick_exits: 0,
             });
         }
-        Ok(Self { slots })
+        Ok(pool)
     }
 
     fn supervise(&mut self, binary: &Path, workspace: &Path, options: &SupervisorOptions) {
         for slot in &mut self.slots {
-            let exited = match slot.child.as_mut() {
-                Some(child) => match child.try_wait() {
-                    Ok(Some(status)) => Some(Ok(status)),
-                    Ok(None) => None,
-                    Err(error) => Some(Err(error)),
-                },
-                None => Some(Err(std::io::Error::other("worker not running"))),
-            };
-            if let Some(outcome) = exited {
-                slot.child = None;
+            let name = worker_name(options, slot.index);
+            if let Some(child) = slot.child.as_mut() {
+                let ended = match child.try_wait() {
+                    Ok(None) => continue,
+                    Ok(Some(status)) => format!("exited ({status})"),
+                    Err(error) => format!("unavailable: {error}"),
+                };
+                slot.note_exit();
                 if !options.quiet {
-                    match outcome {
-                        Ok(status) => eprintln!(
-                            "[supervisor] worker {} exited ({status}); restarting",
-                            worker_name(options, slot.index)
-                        ),
-                        Err(error) => eprintln!(
-                            "[supervisor] worker {} unavailable: {error}; restarting",
-                            worker_name(options, slot.index)
-                        ),
-                    }
+                    let delay = slot.restart_delay();
+                    eprintln!("[supervisor] worker {name} {ended}; restarting in {delay:?}");
                 }
             }
-            if slot.child.is_none() {
-                match spawn_worker(binary, workspace, options, slot.index) {
-                    Ok(child) => slot.child = Some(child),
-                    Err(error) => {
-                        if !options.quiet {
-                            eprintln!(
-                                "[supervisor] failed to start worker {}: {error}",
-                                worker_name(options, slot.index)
-                            );
-                        }
+            if slot.started_at.elapsed() < slot.restart_delay() {
+                continue;
+            }
+            slot.started_at = Instant::now();
+            match spawn_worker(binary, workspace, options, slot.index) {
+                Ok(child) => slot.child = Some(child),
+                Err(error) => {
+                    slot.note_exit();
+                    if !options.quiet {
+                        eprintln!("[supervisor] failed to start worker {name}: {error}");
                     }
                 }
             }
@@ -582,36 +574,21 @@ impl WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        for slot in &mut self.slots {
-            if let Some(child) = slot.child.as_mut() {
-                terminate_worker(child);
+        let mut stopping = self
+            .slots
+            .iter_mut()
+            .filter_map(|slot| slot.child.take())
+            .map(|child| (process::ask_to_stop(&child), child))
+            .collect::<Vec<_>>();
+        let deadline = Instant::now() + WORKER_STOP_GRACE;
+        for (asked, child) in &mut stopping {
+            while *asked && Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(25));
+            }
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                process::kill_tree(child);
             }
         }
-    }
-}
-
-fn terminate_worker(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-        }
-        for _ in 0..20 {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                _ => thread::sleep(Duration::from_millis(25)),
-            }
-        }
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-        let _ = child.wait();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
 
@@ -660,16 +637,7 @@ fn spawn_worker(
     if options.worktree {
         command.arg("--worktree");
     }
-    #[cfg(unix)]
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    command
+    process::own_tree(&mut command)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

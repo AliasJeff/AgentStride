@@ -40,6 +40,7 @@ pub fn issue_token(
     validate_lease(&lease, actor)?;
     let workspace_id = store.ensure_workspace_id()?;
     Ok(ClaimToken::new(
+        &store.signing_key()?,
         workspace_id,
         issue.id,
         actor.clone(),

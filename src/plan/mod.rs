@@ -10,7 +10,7 @@ pub use git::{GitFile, GitRepository, GitStatus};
 pub use proposal::{PlanProposal, ProposalStatus};
 pub use reconcile::{PlanChange, PlanGraph, reconcile};
 pub use revision::PlanRevision;
-pub use service::{ReconcileRunError, reconcile_run};
+pub use service::{PlanReader, ReconcileRunError, reconcile_run};
 
 use std::path::PathBuf;
 

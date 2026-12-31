@@ -83,6 +83,12 @@ pub enum TaskStatus {
     Invalidated,
 }
 
+impl TaskStatus {
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Invalidated)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunTask {
     pub task_id: TaskId,
@@ -165,6 +171,36 @@ impl MutableState {
             .ok_or_else(|| RuntimeError::TaskNotFound {
                 task_id: task_id.to_string(),
             })
+    }
+
+    /// Whether a task is parked until the plan changes: it is waiting, and
+    /// no timer is going to wake it.
+    pub fn awaits_plan(&self, task: &RunTask) -> bool {
+        task.status == TaskStatus::Waiting
+            && !self
+                .timers
+                .values()
+                .any(|timer| !timer.fired && timer.task_id == task.task_id)
+    }
+
+    /// How often a task has failed and been put back. Every retry arms one
+    /// timer, so history already holds the count; a handoff or a wait for
+    /// approval arms none, and costs the task nothing.
+    pub fn retries(&self, task_id: &TaskId) -> u32 {
+        self.timers
+            .values()
+            .filter(|timer| &timer.task_id == task_id)
+            .count() as u32
+    }
+
+    /// Nothing is running and nothing is going to wake up: what is still
+    /// pending stays pending unless a reconcile finds it ready.
+    pub fn is_at_rest(&self) -> bool {
+        self.timers.values().all(|timer| timer.fired)
+            && self
+                .tasks
+                .values()
+                .all(|task| task.status == TaskStatus::Pending || task.status.is_terminal())
     }
 
     pub fn reconcile_plan(
@@ -410,6 +446,10 @@ pub enum EventKind {
     PlanRevisionActivated {
         old_plan_revision: String,
         new_plan_revision: String,
+    },
+    /// A task that waited for a plan is pending again under the new one.
+    TaskReleased {
+        task_id: TaskId,
     },
     TaskInvalidated {
         task_id: TaskId,
@@ -726,7 +766,7 @@ fn decide_kinds(
             }
             let task = state.task(task_id)?;
             require_attempt(task, attempt_id, worker)?;
-            require_status(task, TaskStatus::Running)?;
+            require_active_attempt_status(task)?;
             Ok((
                 now.clone(),
                 vec![EventKind::TaskFailed {
@@ -797,20 +837,20 @@ fn decide_kinds(
                     timer_id: timer_id.to_string(),
                 });
             }
-            Ok((
-                now.clone(),
-                vec![
-                    EventKind::TimerFired {
-                        timer_id: timer_id.clone(),
-                    },
-                    EventKind::TaskReady {
-                        task_id: timer.task_id.clone(),
-                    },
-                    EventKind::TaskScheduled {
-                        task_id: timer.task_id.clone(),
-                    },
-                ],
-            ))
+            let mut events = vec![EventKind::TimerFired {
+                timer_id: timer_id.clone(),
+            }];
+            // The plan may have dropped the task while it waited. Its timer
+            // still has to go, or the run could never end.
+            if state.task(&timer.task_id)?.status == TaskStatus::Waiting {
+                events.push(EventKind::TaskReady {
+                    task_id: timer.task_id.clone(),
+                });
+                events.push(EventKind::TaskScheduled {
+                    task_id: timer.task_id.clone(),
+                });
+            }
+            Ok((now.clone(), events))
         }
         CommandKind::PauseRun { now } => {
             require_timestamp(now)?;
@@ -843,6 +883,16 @@ fn decide_kinds(
                     old_plan_revision: state.plan_revision.clone(),
                     new_plan_revision: new_plan_revision.clone(),
                 });
+                // A new plan is the answer to every task that waited for one.
+                events.extend(
+                    state
+                        .tasks
+                        .values()
+                        .filter(|task| state.awaits_plan(task))
+                        .map(|task| EventKind::TaskReleased {
+                            task_id: task.task_id.clone(),
+                        }),
+                );
             }
             let mut seen = std::collections::BTreeSet::new();
             let discovered_set = discovered
@@ -1175,6 +1225,12 @@ fn apply_kind(state: &mut MutableState, event: &EventKind) -> Result<(), Runtime
             }
             state.plan_revision = new_plan_revision.clone();
         }
+        EventKind::TaskReleased { task_id } => {
+            let task = state.task_mut(task_id)?;
+            require_status(task, TaskStatus::Waiting)?;
+            task.status = TaskStatus::Pending;
+            task.failure = None;
+        }
         EventKind::TaskInvalidated { task_id, reason } => {
             if reason.trim().is_empty() {
                 return Err(RuntimeError::EmptyPlanChangeReason);
@@ -1233,10 +1289,7 @@ fn validate_invalidatable(state: &MutableState, task_id: &TaskId) -> Result<(), 
 }
 
 fn validate_invalidatable_task(task: &RunTask) -> Result<(), RuntimeError> {
-    if matches!(
-        task.status,
-        TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Invalidated
-    ) {
+    if task.status.is_terminal() {
         return Err(RuntimeError::TaskAlreadyTerminal {
             task_id: task.task_id.to_string(),
             status: task.status,
@@ -1282,10 +1335,18 @@ fn finish_run_events(
 ) -> Result<(String, Vec<EventKind>), RuntimeError> {
     require_timestamp(now)?;
     require_running(state)?;
+    // Failing a run also closes the tasks that never got to start. A run
+    // that completes has none.
+    let stranded = state
+        .tasks
+        .values()
+        .filter(|task| expect_failed && task.status == TaskStatus::Pending)
+        .map(|task| task.task_id.clone())
+        .collect::<Vec<_>>();
     if state
         .tasks
         .values()
-        .any(|task| !is_terminal_task_status(task.status))
+        .any(|task| !task.status.is_terminal() && !stranded.contains(&task.task_id))
     {
         return Err(RuntimeError::RunIncomplete {
             run_id: state.run_id.to_string(),
@@ -1300,7 +1361,7 @@ fn finish_run_events(
         .tasks
         .values()
         .any(|task| task.status == TaskStatus::Failed);
-    if expect_failed && !has_failed {
+    if expect_failed && !has_failed && stranded.is_empty() {
         return Err(RuntimeError::RunHasNoFailedTasks {
             run_id: state.run_id.to_string(),
         });
@@ -1310,19 +1371,19 @@ fn finish_run_events(
             run_id: state.run_id.to_string(),
         });
     }
-    let event = if expect_failed {
+    let mut events = stranded
+        .into_iter()
+        .map(|task_id| EventKind::TaskInvalidated {
+            task_id,
+            reason: "the run ended before its dependencies were met".to_owned(),
+        })
+        .collect::<Vec<_>>();
+    events.push(if expect_failed {
         EventKind::RunFailed
     } else {
         EventKind::RunCompleted
-    };
-    Ok((now.to_owned(), vec![event]))
-}
-
-fn is_terminal_task_status(status: TaskStatus) -> bool {
-    matches!(
-        status,
-        TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Invalidated
-    )
+    });
+    Ok((now.to_owned(), events))
 }
 
 fn require_run_status(state: &MutableState, expected: RunStatus) -> Result<(), RuntimeError> {

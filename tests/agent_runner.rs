@@ -174,7 +174,7 @@ fn runner_commits_checkpoint_and_keeps_attempt_recoverable() {
     );
 
     let recovered = store
-        .recover_expired_runtime_tasks(&run_id, "2026-09-29T00:01:03Z", 0)
+        .recover_expired_runtime_tasks(&run_id, "2026-09-29T00:01:03Z", 0, 3)
         .expect("recover");
     assert_eq!(recovered.recovered.len(), 1);
 }

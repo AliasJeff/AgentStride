@@ -162,7 +162,7 @@ fn research_run_survives_restart_and_approved_plan_evolution() {
         .expect("activate evolved plan");
 
     let report = store
-        .recover_expired_runtime_tasks(&run_id, "2026-09-29T00:00:06Z", 0)
+        .recover_expired_runtime_tasks(&run_id, "2026-09-29T00:00:06Z", 0, 3)
         .expect("recover crashed worker");
     assert_eq!(report.recovered, vec![lease.durable_task_id.clone()]);
     store
