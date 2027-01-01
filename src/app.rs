@@ -495,6 +495,7 @@ impl App {
                             &run_id,
                             &now()?,
                             args.retry_delay,
+                            args.max_attempts,
                         )?;
                         mode.print_json_or_human(
                             &report,
@@ -791,11 +792,10 @@ fn reconcile_run(
     let run_id = RunId::new(run_id_value)?;
     let superseded = parse_supersessions(supersession_values, reason)?;
     Ok(crate::plan::reconcile_run(
-        workspace,
+        &mut crate::plan::PlanReader::new(workspace),
         store,
         &run_id,
         revision,
-        reason,
         superseded,
         &now()?,
     )?)
@@ -1835,7 +1835,7 @@ fn run_worker_loop<W: AgentWorker>(
             max_backoff_seconds: args.retry_max_backoff_seconds,
         },
     );
-    loop {
+    while !crate::process::stop_requested() {
         let started_at = now()?;
         let lease_until = after_seconds(&started_at, args.lease_seconds)?;
         let result = runner.run_until_terminal(store, &started_at, &lease_until, args.max_steps)?;

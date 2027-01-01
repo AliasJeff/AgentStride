@@ -351,7 +351,7 @@ fn advance_frontier(
 ) -> Vec<TaskId> {
     let state = store.runtime_state(run_id).expect("runtime state");
     let graph = PlanGraph::from_git(repository, revision).expect("plan graph");
-    let change = reconcile(&graph, &graph, &state, Vec::new(), "advance").expect("reconcile");
+    let change = reconcile(&graph, &graph, &state, Vec::new(), now).expect("reconcile");
     let command = state
         .reconcile_plan(
             revision.to_owned(),

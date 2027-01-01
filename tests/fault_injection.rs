@@ -58,7 +58,7 @@ fn reopening_the_database_recovers_an_expired_worker_lease() {
     let mut recovered_store = Store::open(&database).expect("reopen");
     recovered_store.migrate().expect("migrate again");
     let report = recovered_store
-        .recover_expired_runtime_tasks(&run_id, "2026-09-29T00:00:06Z", 1)
+        .recover_expired_runtime_tasks(&run_id, "2026-09-29T00:00:06Z", 1, 3)
         .expect("recover");
     assert_eq!(report.recovered.len(), 1);
 

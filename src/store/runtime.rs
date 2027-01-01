@@ -132,21 +132,37 @@ impl Store {
         run_id: &RunId,
         command: Command,
     ) -> Result<RuntimeStateResult, StoreError> {
+        self.apply_runtime_command_with(run_id, |_| Ok(command))
+    }
+
+    /// Apply the command `decide` arrives at from the state the transaction
+    /// sees. Nothing can change between the look and the write.
+    pub fn apply_runtime_command_with<E: From<StoreError>>(
+        &mut self,
+        run_id: &RunId,
+        decide: impl FnOnce(&MutableState) -> Result<Command, E>,
+    ) -> Result<RuntimeStateResult, E> {
         let transaction = self
             .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let command = decide(&load_state(&transaction, run_id)?)?;
         let result = apply_runtime_command_in_transaction(&transaction, run_id, command)?;
-        transaction.commit()?;
+        transaction.commit().map_err(StoreError::from)?;
         Ok(result)
+    }
+
+    fn verify_runtime_task_token(&self, token: &RuntimeTaskToken) -> Result<(), StoreError> {
+        Ok(token.verify(&self.ensure_workspace_id()?, &self.signing_key()?)?)
     }
 
     pub fn issue_runtime_task_token(
         &self,
         lease: &RuntimeTaskLease,
     ) -> Result<RuntimeTaskToken, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
         Ok(RuntimeTaskToken::new(
-            workspace_id,
+            &self.signing_key()?,
+            self.ensure_workspace_id()?,
             lease.run_id.clone(),
             lease.durable_task_id.clone(),
             lease.task_id.clone(),
@@ -163,8 +179,7 @@ impl Store {
         result: Value,
         now: &str,
     ) -> Result<RuntimeStateResult, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
-        token.verify_signature(&workspace_id)?;
+        self.verify_runtime_task_token(token)?;
         if now.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyTimestamp.into());
         }
@@ -216,8 +231,7 @@ impl Store {
         progress: Value,
         now: &str,
     ) -> Result<RuntimeStateResult, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
-        token.verify_signature(&workspace_id)?;
+        self.verify_runtime_task_token(token)?;
         if now.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyTimestamp.into());
         }
@@ -252,8 +266,7 @@ impl Store {
         reason: &str,
         now: &str,
     ) -> Result<RuntimeStateResult, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
-        token.verify_signature(&workspace_id)?;
+        self.verify_runtime_task_token(token)?;
         if reason.trim().is_empty() || now.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyFailure.into());
         }
@@ -286,8 +299,7 @@ impl Store {
         next_step: &str,
         now: &str,
     ) -> Result<RuntimeStateResult, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
-        token.verify_signature(&workspace_id)?;
+        self.verify_runtime_task_token(token)?;
         if summary.trim().is_empty() || next_step.trim().is_empty() || now.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyFailure.into());
         }
@@ -322,8 +334,7 @@ impl Store {
         error: &str,
         now: &str,
     ) -> Result<RuntimeStateResult, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
-        token.verify_signature(&workspace_id)?;
+        self.verify_runtime_task_token(token)?;
         if retry_at.trim().is_empty() || error.trim().is_empty() || now.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyFailure.into());
         }
@@ -355,8 +366,7 @@ impl Store {
         error: &str,
         now: &str,
     ) -> Result<RuntimeStateResult, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
-        token.verify_signature(&workspace_id)?;
+        self.verify_runtime_task_token(token)?;
         if error.trim().is_empty() || now.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyFailure.into());
         }
@@ -407,8 +417,7 @@ impl Store {
         token: &RuntimeTaskToken,
         now: &str,
     ) -> Result<RuntimeStateResult, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
-        token.verify_signature(&workspace_id)?;
+        self.verify_runtime_task_token(token)?;
         if now.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyTimestamp.into());
         }
@@ -459,8 +468,7 @@ impl Store {
         now: &str,
         lease_until: &str,
     ) -> Result<RuntimeTaskLease, StoreError> {
-        let workspace_id = self.ensure_workspace_id()?;
-        token.verify_signature(&workspace_id)?;
+        self.verify_runtime_task_token(token)?;
         if now.trim().is_empty() || lease_until.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyTimestamp.into());
         }
@@ -607,6 +615,7 @@ impl Store {
             "SELECT timer_id, run_id, task_id, fire_at
              FROM runtime_timers
              WHERE status = 'pending' AND fire_at <= ?1
+               AND run_id IN (SELECT run_id FROM runtime_runs WHERE status = 'running')
              ORDER BY fire_at, timer_id
              LIMIT ?2",
         )?;
@@ -700,11 +709,15 @@ impl Store {
         })
     }
 
+    /// Take back the leases that ran out. A task gets another attempt until
+    /// it has used up `max_attempts`: one that takes its worker down every
+    /// time would otherwise be handed out for ever.
     pub fn recover_expired_runtime_tasks(
         &mut self,
         run_id: &RunId,
         now: &str,
         retry_delay_seconds: i64,
+        max_attempts: u32,
     ) -> Result<RuntimeRecoveryReport, StoreError> {
         if now.trim().is_empty() {
             return Err(crate::runtime::RuntimeError::EmptyTimestamp.into());
@@ -731,6 +744,7 @@ impl Store {
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
+        let before = load_state(&transaction, run_id)?;
         let mut recovered = Vec::new();
         for durable_task_id in &expired {
             let current = transaction
@@ -751,17 +765,29 @@ impl Store {
             let Some((raw_task_id, raw_attempt_id, raw_worker)) = current else {
                 continue;
             };
-            let command = Command::new(
-                format!("recover-{durable_task_id}"),
+            let task_id = TaskId::new(raw_task_id)?;
+            let attempt_id = AttemptId::new(raw_attempt_id)?;
+            let worker = Actor::new(raw_worker)?;
+            let attempts = before.retries(&task_id).saturating_add(1);
+            let kind = if attempts < max_attempts {
                 CommandKind::TimeoutTask {
-                    task_id: TaskId::new(raw_task_id)?,
-                    attempt_id: AttemptId::new(raw_attempt_id)?,
-                    worker: Actor::new(raw_worker)?,
+                    task_id,
+                    attempt_id,
+                    worker,
                     timer_id: crate::runtime::TimerId::new(format!("timer-{durable_task_id}"))?,
                     retry_at: retry_at.clone(),
                     now: now.to_owned(),
-                },
-            )?;
+                }
+            } else {
+                CommandKind::FailTask {
+                    task_id,
+                    attempt_id,
+                    worker,
+                    error: format!("lease expired on attempt {attempts} of {max_attempts}"),
+                    now: now.to_owned(),
+                }
+            };
+            let command = Command::new(format!("recover-{durable_task_id}"), kind)?;
             apply_runtime_command_in_transaction(&transaction, run_id, command)?;
             recovered.push(durable_task_id.clone());
         }
@@ -909,7 +935,7 @@ impl Store {
                  FROM runtime_tasks
                  WHERE status = 'ready' AND available_at <= ?1
                    AND (preferred_worker IS NULL OR preferred_worker = ?2)
-                 ORDER BY available_at, durable_task_id
+                 ORDER BY available_at, rowid
                  LIMIT 1",
                 params![now, worker.as_str()],
                 |row| {
@@ -1557,6 +1583,9 @@ fn event_parts(kind: &EventKind) -> Result<EventMetadata, StoreError> {
         EventKind::RunCompleted => ("run_completed", None, None, None),
         EventKind::RunFailed => ("run_failed", None, None, None),
         EventKind::PlanRevisionActivated { .. } => ("plan_revision_activated", None, None, None),
+        EventKind::TaskReleased { task_id } => {
+            ("task_released", Some(task_id.to_string()), None, None)
+        }
         EventKind::TaskInvalidated { task_id, .. } => {
             ("task_invalidated", Some(task_id.to_string()), None, None)
         }
@@ -1627,6 +1656,7 @@ fn event_type_for(kind: &EventKind) -> String {
         EventKind::RunCompleted => "run_completed",
         EventKind::RunFailed => "run_failed",
         EventKind::PlanRevisionActivated { .. } => "plan_revision_activated",
+        EventKind::TaskReleased { .. } => "task_released",
         EventKind::TaskInvalidated { .. } => "task_invalidated",
         EventKind::TaskSuperseded { .. } => "task_superseded",
     }
@@ -2154,7 +2184,7 @@ mod tests {
             .expect("poll task");
 
         let report = store
-            .recover_expired_runtime_tasks(&run_id(), "2026-09-29T00:00:06Z", 10)
+            .recover_expired_runtime_tasks(&run_id(), "2026-09-29T00:00:06Z", 10, 3)
             .expect("recover");
         assert_eq!(report.inspected, 1);
         assert_eq!(report.recovered, vec![lease.durable_task_id.clone()]);

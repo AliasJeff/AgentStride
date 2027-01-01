@@ -7,6 +7,7 @@ pub mod graph;
 pub mod mcp;
 pub mod output;
 pub mod plan;
+pub mod process;
 pub mod runner;
 pub mod runtime;
 pub mod store;

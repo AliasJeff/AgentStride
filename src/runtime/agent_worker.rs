@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -129,7 +131,26 @@ impl<'a> AgentSession<'a> {
         })
     }
 
-    fn checkpoint_task(&mut self, progress: Value, now: &str) -> Result<(), AgentWorkerError> {
+    /// The commits these tasks left behind. One that ran outside a worktree
+    /// left none.
+    pub(crate) fn commits_of(
+        &self,
+        tasks: impl IntoIterator<Item = TaskId>,
+    ) -> Result<Vec<String>, AgentWorkerError> {
+        let state = self.store.runtime_state(&self.token.run_id)?;
+        Ok(tasks
+            .into_iter()
+            .filter_map(|task_id| state.tasks.get(&task_id)?.result.as_ref())
+            .filter_map(|result| result["worktree"]["commit"].as_str())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(crate) fn checkpoint_task(
+        &mut self,
+        progress: Value,
+        now: &str,
+    ) -> Result<(), AgentWorkerError> {
         self.store
             .checkpoint_runtime_task(&self.token, progress, now)?;
         Ok(())
@@ -214,6 +235,24 @@ impl RetryPolicy {
     }
 }
 
+/// The runner's time: what the caller said it was, plus what has passed
+/// since. An agent may work for an hour, and a retry is due so long after it
+/// failed, not after it began. Whole seconds are enough for that, and a step
+/// shorter than one happens at the time it was given.
+struct Clock<'a> {
+    start: &'a str,
+    since: Instant,
+}
+
+impl Clock<'_> {
+    fn now(&self) -> Result<String, AgentRunnerError> {
+        match self.since.elapsed().as_secs() {
+            0 => Ok(self.start.to_owned()),
+            passed => retry_at(self.start, passed as i64),
+        }
+    }
+}
+
 pub struct AgentRunner<W> {
     worker: W,
     actor: crate::domain::Actor,
@@ -266,8 +305,13 @@ where
         let mut session = AgentSession::new(store, token);
         let durable_task_id = lease.durable_task_id.clone();
         let task_id = lease.task_id.to_string();
+        let clock = Clock {
+            start: now,
+            since: Instant::now(),
+        };
         for step in 0..max_steps {
             let outcome = self.worker.execute(&lease, &mut session)?;
+            let now = &clock.now()?;
             match outcome {
                 AgentOutcome::Checkpointed { progress } => {
                     session.checkpoint_task(progress.clone(), now)?;
@@ -289,10 +333,14 @@ where
                 }
                 AgentOutcome::Failed { kind, message } => {
                     let token = session.into_token();
-                    if kind == ErrorKind::Transient
-                        && lease.attempt < self.retry_policy.max_attempts
-                    {
-                        let delay = self.retry_policy.delay_seconds(lease.attempt)?;
+                    // Counted in failures: being handed over or waiting for
+                    // a plan is no reason to be given up on sooner.
+                    let failures = store
+                        .runtime_state(&lease.run_id)?
+                        .retries(&lease.task_id)
+                        .saturating_add(1);
+                    if kind == ErrorKind::Transient && failures < self.retry_policy.max_attempts {
+                        let delay = self.retry_policy.delay_seconds(failures)?;
                         let retry_at = retry_at(now, delay)?;
                         let timer_id = crate::runtime::TimerId::new(format!(
                             "retry-{}-{}",

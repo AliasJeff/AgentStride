@@ -1,6 +1,5 @@
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     thread,
@@ -13,6 +12,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     domain::IssueId,
     plan::{GitRepository, PlanGraph},
+    process,
+    runtime::TaskId,
     runtime::agent_worker::{
         AgentContext, AgentOutcome, AgentSession, AgentWorker, AgentWorkerError, ErrorKind,
     },
@@ -54,7 +55,6 @@ struct Worktree {
     path: PathBuf,
     branch: String,
     base_revision: String,
-    project_root: PathBuf,
 }
 
 impl CliAgentWorker {
@@ -275,11 +275,22 @@ impl AgentWorker for CliAgentWorker {
         let stderr_path = self.artifacts_dir.join(format!("{base}.stderr.log"));
         let last_message_path = self.artifacts_dir.join(format!("{base}.last.txt"));
         let outcome_path = self.artifacts_dir.join(format!("{base}.outcome.json"));
+        let prompt_path = self.artifacts_dir.join(format!("{base}.prompt.txt"));
         let _ = fs::remove_file(&outcome_path);
         let _ = fs::remove_file(&last_message_path);
 
+        let graph =
+            PlanGraph::from_git(&GitRepository::new(&self.cwd), &context.plan_revision).ok();
         let prepared_worktree = if self.worktree {
-            Some(self.prepare_worktree(lease, &context)?)
+            let worktree = self.prepare_worktree(lease, &context)?;
+            let upstream = session.commits_of(upstream_tasks(graph.as_ref(), lease))?;
+            if let Some(conflict) = self.merge_upstream(&worktree, &upstream)? {
+                return Ok(AgentOutcome::Failed {
+                    kind: ErrorKind::Permanent,
+                    message: conflict,
+                });
+            }
+            Some(worktree)
         } else {
             None
         };
@@ -289,19 +300,23 @@ impl AgentWorker for CliAgentWorker {
             .unwrap_or_else(|| self.cwd.clone());
 
         let prompt = build_prompt(
+            graph.as_ref(),
             &cwd,
             &context,
             lease,
             &outcome_path,
             prepared_worktree.is_some(),
         );
+        // From a file, not a pipe: an agent that is slow to read its prompt
+        // must not keep the worker from its heartbeats.
+        fs::write(&prompt_path, &prompt)?;
         let stdout_file = fs::File::create(&stdout_path)?;
         let stderr_file = fs::File::create(&stderr_path)?;
         let mut command = self.command(&cwd, &prompt, &last_message_path);
         command
             .current_dir(&cwd)
             .stdin(if self.prompt_mode == PromptMode::Stdin {
-                Stdio::piped()
+                Stdio::from(fs::File::open(&prompt_path)?)
             } else {
                 Stdio::null()
             })
@@ -320,16 +335,8 @@ impl AgentWorker for CliAgentWorker {
             command.env("AGENT_STRIDE_WORKTREE", &worktree.path);
         }
 
-        let mut child = command.spawn()?;
-        if self.prompt_mode == PromptMode::Stdin
-            && let Some(mut stdin) = child.stdin.take()
-            && let Err(error) = stdin.write_all(prompt.as_bytes())
-            && error.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AgentWorkerError::Process(error));
-        }
+        process::listen_for_stop();
+        let mut child = process::own_tree(&mut command).spawn()?;
 
         let started = Instant::now();
         let heartbeat_every =
@@ -348,20 +355,29 @@ impl AgentWorker for CliAgentWorker {
                         started,
                     )?;
                     if let Some(worktree) = prepared_worktree.as_ref() {
-                        return self.finalize_worktree(outcome, worktree, lease);
+                        return self.settle_worktree(outcome, worktree, lease, &context, session);
                     }
                     return Ok(outcome);
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    process::kill_tree(&mut child);
                     return Err(AgentWorkerError::Process(error));
                 }
             }
+            // The task goes back to the queue now, and at no cost to it,
+            // instead of when its lease runs out.
+            if process::stop_requested() {
+                process::kill_tree(&mut child);
+                return Ok(AgentOutcome::HandedOff {
+                    to_worker: None,
+                    summary: "the worker was asked to stop".to_owned(),
+                    artifacts: String::new(),
+                    next_step: "continue from the latest checkpoint".to_owned(),
+                });
+            }
             if started.elapsed() >= self.timeout {
-                let _ = child.kill();
-                let _ = child.wait();
+                process::kill_tree(&mut child);
                 return Ok(AgentOutcome::Failed {
                     kind: ErrorKind::Transient,
                     message: format!(
@@ -374,8 +390,7 @@ impl AgentWorker for CliAgentWorker {
                 let now = now_rfc3339()?;
                 let lease_until = add_seconds_rfc3339(&now, self.lease_seconds)?;
                 if let Err(error) = session.heartbeat(&now, &lease_until) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    process::kill_tree(&mut child);
                     return Err(AgentWorkerError::LeaseLost {
                         message: error.to_string(),
                     });
@@ -388,6 +403,10 @@ impl AgentWorker for CliAgentWorker {
 }
 
 impl CliAgentWorker {
+    /// A worktree is a cache of a commit: the plan revision to begin with,
+    /// and from the first checkpoint on the commit that was made for it. So
+    /// a later step, or a later attempt, goes on from what the checkpoint
+    /// says is done.
     fn prepare_worktree(
         &self,
         lease: &RuntimeTaskLease,
@@ -397,49 +416,106 @@ impl CliAgentWorker {
         fs::create_dir_all(&worktrees_dir)?;
         let run_slug = sanitize(lease.run_id.as_str());
         let task_slug = sanitize(lease.task_id.as_str());
-        let path = worktrees_dir.join(format!("{run_slug}-{task_slug}-a{}", lease.attempt));
-        let branch = format!("agent-stride/{run_slug}/{task_slug}-a{}", lease.attempt);
-        if path.exists() {
-            let _ = self.git_capture(
-                &self.cwd,
-                &["worktree", "remove", "--force", &path.to_string_lossy()],
-            );
-            let _ = fs::remove_dir_all(&path);
+        let checkpoint = context
+            .checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint["worktree"]["commit"].as_str());
+        let worktree = Worktree {
+            path: worktrees_dir.join(format!("{run_slug}-{task_slug}-a{}", lease.attempt)),
+            branch: format!("agent-stride/{run_slug}/{task_slug}-a{}", lease.attempt),
+            base_revision: checkpoint.unwrap_or(&context.plan_revision).to_owned(),
+        };
+        if worktree.path.exists() {
+            // Left by this attempt's last step, build output and all.
+            let head = self.git_capture(&worktree.path, &["rev-parse", "HEAD"]);
+            if checkpoint.is_some_and(|commit| head.is_ok_and(|head| head.trim() == commit)) {
+                return Ok(worktree);
+            }
+            self.remove_worktree(&worktree);
         }
-        let path_string = path.to_string_lossy().into_owned();
         self.git_capture(
             &self.cwd,
             &[
                 "worktree",
                 "add",
                 "--detach",
-                &path_string,
-                &context.plan_revision,
+                &worktree.path.to_string_lossy(),
+                &worktree.base_revision,
             ],
         )?;
-        Ok(Worktree {
-            path,
-            branch,
-            base_revision: context.plan_revision.clone(),
-            project_root: self.cwd.clone(),
-        })
+        Ok(worktree)
     }
 
-    fn finalize_worktree(
+    /// Bring in what the tasks before this one committed. Two of them may
+    /// have changed the same lines; which of them is right is not for the
+    /// runtime to say, so that is reported and nothing is run.
+    fn merge_upstream(
+        &self,
+        worktree: &Worktree,
+        commits: &[String],
+    ) -> Result<Option<String>, AgentWorkerError> {
+        for commit in commits {
+            let Err(error) =
+                self.git_commit_capture(&worktree.path, &["merge", "--quiet", "--no-edit", commit])
+            else {
+                continue;
+            };
+            let conflicts =
+                self.git_capture(&worktree.path, &["diff", "--name-only", "--diff-filter=U"])?;
+            if conflicts.trim().is_empty() {
+                return Err(error);
+            }
+            return Ok(Some(format!(
+                "upstream commit {commit} conflicts with the others in: {}\n(worktree kept at {})",
+                conflicts.trim().replace('\n', ", "),
+                worktree.path.display()
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Keep what the attempt did, wherever it stopped. Only a failed attempt
+    /// is left as it is, for someone to look at.
+    fn settle_worktree(
         &self,
         outcome: AgentOutcome,
         worktree: &Worktree,
         lease: &RuntimeTaskLease,
+        context: &AgentContext,
+        session: &mut AgentSession<'_>,
     ) -> Result<AgentOutcome, AgentWorkerError> {
-        let AgentOutcome::Completed { mut result } = outcome else {
-            return Ok(match outcome {
-                AgentOutcome::Failed { kind, message } => AgentOutcome::Failed {
-                    kind,
-                    message: format!("{message}\n(worktree kept at {})", worktree.path.display()),
-                },
-                other => other,
-            });
-        };
+        Ok(match outcome {
+            AgentOutcome::Completed { result } => {
+                let record = self.commit_worktree(worktree, lease)?;
+                self.remove_worktree(worktree);
+                AgentOutcome::Completed {
+                    result: with_worktree_record(result, record),
+                }
+            }
+            AgentOutcome::Checkpointed { progress } => AgentOutcome::Checkpointed {
+                progress: with_worktree_record(progress, self.commit_worktree(worktree, lease)?),
+            },
+            AgentOutcome::HandedOff { .. } => {
+                let record = self.commit_worktree(worktree, lease)?;
+                let progress = context.checkpoint.clone().unwrap_or_else(|| json!({}));
+                session.checkpoint_task(with_worktree_record(progress, record), &now_rfc3339()?)?;
+                outcome
+            }
+            AgentOutcome::Failed { kind, message } => AgentOutcome::Failed {
+                kind,
+                message: format!("{message}\n(worktree kept at {})", worktree.path.display()),
+            },
+            other => other,
+        })
+    }
+
+    /// Commit whatever the agent changed to the attempt's branch, and say
+    /// where it is.
+    fn commit_worktree(
+        &self,
+        worktree: &Worktree,
+        lease: &RuntimeTaskLease,
+    ) -> Result<Value, AgentWorkerError> {
         let status = self.git_capture(&worktree.path, &["status", "--porcelain"])?;
         if !status.trim().is_empty() {
             self.git_capture(&worktree.path, &["add", "-A"])?;
@@ -448,45 +524,44 @@ impl CliAgentWorker {
                 lease.task_id.as_str(),
                 lease.attempt
             );
-            self.git_capture(
-                &worktree.path,
-                &[
-                    "-c",
-                    "user.name=AgentStride",
-                    "-c",
-                    "user.email=agent-stride@local",
-                    "commit",
-                    "-qm",
-                    &message,
-                ],
-            )?;
+            self.git_commit_capture(&worktree.path, &["commit", "-qm", &message])?;
         }
-        let commit = self
-            .git_capture(&worktree.path, &["rev-parse", "HEAD"])?
-            .trim()
-            .to_owned();
-        self.git_capture(
-            &worktree.project_root,
-            &["branch", "-f", &worktree.branch, &commit],
-        )?;
-        let path_string = worktree.path.to_string_lossy().into_owned();
-        if self
-            .git_capture(
-                &worktree.project_root,
-                &["worktree", "remove", "--force", &path_string],
-            )
-            .is_err()
-        {
-            let _ = fs::remove_dir_all(&worktree.path);
-            let _ = self.git_capture(&worktree.project_root, &["worktree", "prune"]);
-        }
-        result["worktree"] = json!({
+        let head = self.git_capture(&worktree.path, &["rev-parse", "HEAD"])?;
+        let commit = head.trim();
+        self.git_capture(&self.cwd, &["branch", "-f", &worktree.branch, commit])?;
+        Ok(json!({
             "isolated": true,
             "branch": worktree.branch,
             "commit": commit,
             "base_revision": worktree.base_revision,
-        });
-        Ok(AgentOutcome::Completed { result })
+        }))
+    }
+
+    fn remove_worktree(&self, worktree: &Worktree) {
+        let path = worktree.path.to_string_lossy();
+        if self
+            .git_capture(&self.cwd, &["worktree", "remove", "--force", &path])
+            .is_err()
+        {
+            let _ = fs::remove_dir_all(&worktree.path);
+            let _ = self.git_capture(&self.cwd, &["worktree", "prune"]);
+        }
+    }
+
+    /// Git, for the commands that write commits: they need an author.
+    fn git_commit_capture(
+        &self,
+        directory: &Path,
+        args: &[&str],
+    ) -> Result<String, AgentWorkerError> {
+        let mut signed = vec![
+            "-c",
+            "user.name=AgentStride",
+            "-c",
+            "user.email=agent-stride@local",
+        ];
+        signed.extend(args);
+        self.git_capture(directory, &signed)
     }
 
     fn git_capture(&self, directory: &Path, args: &[&str]) -> Result<String, AgentWorkerError> {
@@ -506,7 +581,31 @@ impl CliAgentWorker {
     }
 }
 
+/// The tasks whose work this one builds on.
+fn upstream_tasks(graph: Option<&PlanGraph>, lease: &RuntimeTaskLease) -> Vec<TaskId> {
+    let Some((graph, issue_id)) = graph.zip(IssueId::new(lease.task_id.to_string()).ok()) else {
+        return Vec::new();
+    };
+    graph
+        .blockers(&issue_id)
+        .into_iter()
+        .filter_map(|blocker| TaskId::new(blocker.to_string()).ok())
+        .collect()
+}
+
+/// Agents may report anything, not only an object.
+fn with_worktree_record(value: Value, record: Value) -> Value {
+    let mut value = if value.is_object() {
+        value
+    } else {
+        json!({ "value": value })
+    };
+    value["worktree"] = record;
+    value
+}
+
 fn build_prompt(
+    graph: Option<&PlanGraph>,
     cwd: &Path,
     context: &AgentContext,
     lease: &RuntimeTaskLease,
@@ -514,10 +613,9 @@ fn build_prompt(
     isolated_worktree: bool,
 ) -> String {
     let issue_id = IssueId::new(context.task_id.to_string()).ok();
-    let graph = PlanGraph::from_git(&GitRepository::new(cwd), &context.plan_revision).ok();
     let issue = issue_id
         .as_ref()
-        .and_then(|id| graph.as_ref().and_then(|graph| graph.issues.get(id)));
+        .and_then(|id| graph.and_then(|graph| graph.issues.get(id)));
     let title = issue
         .map(|issue| issue.title.as_str())
         .unwrap_or("(title unavailable)");
@@ -709,13 +807,16 @@ fn provider_error(message: impl Into<String>) -> AgentWorkerError {
     }
 }
 
-fn now_rfc3339() -> Result<String, AgentWorkerError> {
+pub(crate) fn now_rfc3339() -> Result<String, AgentWorkerError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|error| provider_error(format!("failed to format timestamp: {error}")))
 }
 
-fn add_seconds_rfc3339(timestamp: &str, seconds: i64) -> Result<String, AgentWorkerError> {
+pub(crate) fn add_seconds_rfc3339(
+    timestamp: &str,
+    seconds: i64,
+) -> Result<String, AgentWorkerError> {
     let parsed = OffsetDateTime::parse(timestamp, &Rfc3339)
         .map_err(|error| provider_error(format!("invalid timestamp `{timestamp}`: {error}")))?;
     (parsed + time::Duration::seconds(seconds))

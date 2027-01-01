@@ -550,6 +550,10 @@ pub struct RuntimeRecoverArgs {
     /// Retry delay after an expired lease.
     #[arg(long, default_value_t = 30)]
     pub retry_delay: i64,
+
+    /// Attempts a task gets before an expired lease fails it.
+    #[arg(long, default_value_t = 3)]
+    pub max_attempts: u32,
 }
 
 #[derive(Debug, Args)]

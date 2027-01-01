@@ -21,6 +21,7 @@ pub struct ClaimToken {
 
 impl ClaimToken {
     pub fn new(
+        key: &[u8],
         workspace_id: String,
         issue_id: IssueId,
         actor: Actor,
@@ -38,7 +39,7 @@ impl ClaimToken {
             lease_until,
             signature: String::new(),
         };
-        token.signature = token.sign()?;
+        token.signature = hex::encode(token.mac(key)?.finalize().into_bytes());
         Ok(token)
     }
 
@@ -54,6 +55,7 @@ impl ClaimToken {
         Ok(format!("{payload}.{}", self.signature))
     }
 
+    /// Read a token. What it claims means nothing until [`Self::verify`].
     pub fn decode(value: &str) -> Result<Self, TokenError> {
         let (payload, signature) = value.split_once('.').ok_or_else(|| {
             TokenError::Invalid("token must contain payload and signature".to_owned())
@@ -61,18 +63,14 @@ impl ClaimToken {
         let bytes = hex::decode(payload)
             .map_err(|_| TokenError::Invalid("token payload is not hex".to_owned()))?;
         let claims: Claims = serde_json::from_slice(&bytes)?;
-        let token = Self {
+        Ok(Self {
             workspace_id: claims.workspace_id,
             issue_id: claims.issue_id,
             actor: claims.actor,
             revision: claims.revision,
             lease_until: claims.lease_until,
             signature: signature.to_owned(),
-        };
-        if token.sign()? != token.signature {
-            return Err(TokenError::SignatureMismatch);
-        }
-        Ok(token)
+        })
     }
 
     pub fn verify(
@@ -82,6 +80,10 @@ impl ClaimToken {
         actor: &Actor,
         store: &Store,
     ) -> Result<(), TokenError> {
+        let signature = hex::decode(&self.signature).map_err(|_| TokenError::SignatureMismatch)?;
+        self.mac(&store.signing_key()?)?
+            .verify_slice(&signature)
+            .map_err(|_| TokenError::SignatureMismatch)?;
         if self.workspace_id != workspace_id {
             return Err(TokenError::WorkspaceMismatch);
         }
@@ -108,11 +110,11 @@ impl ClaimToken {
         Ok(())
     }
 
-    fn sign(&self) -> Result<String, TokenError> {
-        let mut mac = HmacSha256::new_from_slice(self.workspace_id.as_bytes())
+    fn mac(&self, key: &[u8]) -> Result<HmacSha256, TokenError> {
+        let mut mac = HmacSha256::new_from_slice(key)
             .map_err(|_| TokenError::Invalid("invalid signing key".to_owned()))?;
         mac.update(&canonical_claims(self)?);
-        Ok(hex::encode(mac.finalize().into_bytes()))
+        Ok(mac)
     }
 }
 

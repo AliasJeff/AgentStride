@@ -11,10 +11,14 @@ use async_openai::{
 use serde::Serialize;
 use serde_json::json;
 
-use super::agent_worker::{
-    AgentContext, AgentOutcome, AgentSession, AgentWorker, AgentWorkerError,
+use super::{
+    agent_worker::{AgentContext, AgentOutcome, AgentSession, AgentWorker, AgentWorkerError},
+    cli_worker::{add_seconds_rfc3339, now_rfc3339},
 };
 use crate::store::RuntimeTaskLease;
+
+/// What a lease has left when the request it covers times out.
+const LEASE_MARGIN_SECONDS: i64 = 30;
 
 const DEFAULT_INSTRUCTIONS: &str = r#"
 You are a worker inside a durable agent runtime.
@@ -174,6 +178,10 @@ impl AgentWorker for OpenAiAgentWorker {
         session: &mut AgentSession<'_>,
     ) -> Result<AgentOutcome, AgentWorkerError> {
         let context = session.context(lease)?;
+        // One request, and a lease long enough to wait for its answer.
+        let now = now_rfc3339()?;
+        let lease_seconds = self.timeout.as_secs() as i64 + LEASE_MARGIN_SECONDS;
+        session.heartbeat(&now, &add_seconds_rfc3339(&now, lease_seconds)?)?;
         self.request(lease, &context)
     }
 }

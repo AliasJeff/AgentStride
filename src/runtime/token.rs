@@ -23,6 +23,7 @@ pub struct RuntimeTaskToken {
 impl RuntimeTaskToken {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        key: &[u8],
         workspace_id: String,
         run_id: RunId,
         durable_task_id: String,
@@ -51,7 +52,7 @@ impl RuntimeTaskToken {
             lease_until,
             signature: String::new(),
         };
-        token.signature = token.sign()?;
+        token.signature = hex::encode(token.mac(key)?.finalize().into_bytes());
         Ok(token)
     }
 
@@ -60,6 +61,7 @@ impl RuntimeTaskToken {
         Ok(format!("{payload}.{}", self.signature))
     }
 
+    /// Read a token. What it claims means nothing until [`Self::verify`].
     pub fn decode(value: &str) -> Result<Self, RuntimeTokenError> {
         let (payload, signature) = value
             .split_once('.')
@@ -67,7 +69,7 @@ impl RuntimeTaskToken {
         let bytes = hex::decode(payload)
             .map_err(|_| RuntimeTokenError::Invalid("token payload is not hex".to_owned()))?;
         let claims: Claims = serde_json::from_slice(&bytes)?;
-        let token = Self {
+        Ok(Self {
             workspace_id: claims.workspace_id,
             run_id: claims.run_id,
             durable_task_id: claims.durable_task_id,
@@ -77,21 +79,18 @@ impl RuntimeTaskToken {
             history_version: claims.history_version,
             lease_until: claims.lease_until,
             signature: signature.to_owned(),
-        };
-        if token.sign()? != token.signature {
-            return Err(RuntimeTokenError::SignatureMismatch);
-        }
-        Ok(token)
+        })
     }
 
-    pub fn verify_signature(&self, workspace_id: &str) -> Result<(), RuntimeTokenError> {
+    pub fn verify(&self, workspace_id: &str, key: &[u8]) -> Result<(), RuntimeTokenError> {
         if self.workspace_id != workspace_id {
             return Err(RuntimeTokenError::WorkspaceMismatch);
         }
-        if self.sign()? != self.signature {
-            return Err(RuntimeTokenError::SignatureMismatch);
-        }
-        Ok(())
+        let signature =
+            hex::decode(&self.signature).map_err(|_| RuntimeTokenError::SignatureMismatch)?;
+        self.mac(key)?
+            .verify_slice(&signature)
+            .map_err(|_| RuntimeTokenError::SignatureMismatch)
     }
 
     fn claims(&self) -> Claims {
@@ -107,11 +106,11 @@ impl RuntimeTaskToken {
         }
     }
 
-    fn sign(&self) -> Result<String, RuntimeTokenError> {
-        let mut mac = HmacSha256::new_from_slice(self.workspace_id.as_bytes())
+    fn mac(&self, key: &[u8]) -> Result<HmacSha256, RuntimeTokenError> {
+        let mut mac = HmacSha256::new_from_slice(key)
             .map_err(|_| RuntimeTokenError::Invalid("invalid signing key".to_owned()))?;
         mac.update(&serde_json::to_vec(&self.claims())?);
-        Ok(hex::encode(mac.finalize().into_bytes()))
+        Ok(mac)
     }
 }
 
@@ -147,8 +146,11 @@ mod tests {
         runtime::{AttemptId, RunId, TaskId},
     };
 
+    const KEY: &[u8] = b"signing key";
+
     fn token() -> RuntimeTaskToken {
         RuntimeTaskToken::new(
+            KEY,
             "workspace".to_owned(),
             RunId::new("run-1").expect("run"),
             "run-1-task-1".to_owned(),
@@ -168,8 +170,17 @@ mod tests {
         let decoded = RuntimeTaskToken::decode(&encoded).expect("decode");
         assert_eq!(decoded, token);
         decoded
-            .verify_signature("workspace")
+            .verify("workspace", KEY)
             .expect("signature should verify");
+    }
+
+    #[test]
+    fn a_token_signed_with_what_it_carries_is_rejected() {
+        let mut forged = token();
+        forged.worker = Actor::new("worker-b").expect("actor");
+        let mac = forged.mac(forged.workspace_id.as_bytes()).expect("mac");
+        forged.signature = hex::encode(hmac::Mac::finalize(mac).into_bytes());
+        assert!(forged.verify("workspace", KEY).is_err());
     }
 
     #[test]
@@ -177,6 +188,7 @@ mod tests {
         let token = token();
         let mut encoded = token.encode().expect("encode");
         encoded.push('0');
-        assert!(RuntimeTaskToken::decode(&encoded).is_err());
+        let decoded = RuntimeTaskToken::decode(&encoded).expect("decode");
+        assert!(decoded.verify("workspace", KEY).is_err());
     }
 }

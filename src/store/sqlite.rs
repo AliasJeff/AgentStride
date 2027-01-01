@@ -63,6 +63,26 @@ impl Store {
         )?;
         Ok(workspace_id)
     }
+
+    /// The key capability tokens are signed with: random, made on first use,
+    /// and never part of a token. Whoever can read the database can sign.
+    pub fn signing_key(&self) -> Result<Vec<u8>, StoreError> {
+        const READ: &str = "SELECT value FROM workspace_meta WHERE key = 'signing_key'";
+        let read = || self.connection.query_row(READ, [], |row| row.get(0));
+        let existing: Option<String> = read().optional()?;
+        let key = match existing {
+            Some(key) => key,
+            None => {
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO workspace_meta (key, value)
+                     VALUES ('signing_key', hex(randomblob(32)))",
+                    [],
+                )?;
+                read()?
+            }
+        };
+        Ok(key.into_bytes())
+    }
 }
 
 trait OptionalRow {

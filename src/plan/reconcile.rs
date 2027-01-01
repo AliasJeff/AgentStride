@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 
 use crate::{
-    domain::{Edge, Issue, IssueId, IssueKind},
+    domain::{Edge, EdgeType, Issue, IssueId, IssueKind, Status},
     graph::would_create_cycle,
     runtime::{MutableState, TaskId, TaskStatus, TaskSupersession},
 };
@@ -95,179 +95,217 @@ impl PlanGraph {
         })
     }
 
+    /// Whether this revision asks for the issue to be worked on.
+    fn is_runnable(issue: &Issue) -> bool {
+        issue.kind == IssueKind::Task && issue.status != Status::Closed
+    }
+
+    /// The open tasks that have to succeed before `issue_id` may start: what
+    /// blocks it, and what blocks any issue it is a child of. An epic does no
+    /// work of its own, so an epic that blocks stands for the tasks under it.
+    pub fn blockers(&self, issue_id: &IssueId) -> BTreeSet<IssueId> {
+        let targets = |source: &IssueId, edge_type: EdgeType| {
+            self.edges
+                .iter()
+                .filter(move |edge| edge.edge_type == edge_type && edge.source_id == *source)
+                .map(|edge| edge.target_id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut family = vec![issue_id.clone()];
+        let mut seen = BTreeSet::new();
+        let mut open = Vec::new();
+        while let Some(member) = family.pop() {
+            if seen.insert(member.clone()) {
+                open.extend(targets(&member, EdgeType::Blocks));
+                family.extend(targets(&member, EdgeType::ParentChild));
+            }
+        }
+
+        let mut blockers = BTreeSet::new();
+        let mut expanded = BTreeSet::new();
+        while let Some(blocker) = open.pop() {
+            let Some(issue) = self.issues.get(&blocker) else {
+                continue;
+            };
+            if issue.status == Status::Closed || !expanded.insert(blocker.clone()) {
+                continue;
+            }
+            match issue.kind {
+                IssueKind::Task => {
+                    blockers.insert(blocker);
+                }
+                IssueKind::Epic => open.extend(
+                    self.edges
+                        .iter()
+                        .filter(|edge| {
+                            edge.edge_type == EdgeType::ParentChild && edge.target_id == blocker
+                        })
+                        .map(|edge| edge.source_id.clone()),
+                ),
+            }
+        }
+        blockers
+    }
+
+    /// Candidates whose blockers have all succeeded, most urgent first.
     pub fn ready_frontier(
         &self,
         state: &MutableState,
         candidates: impl IntoIterator<Item = IssueId>,
+        now: &str,
     ) -> Vec<TaskId> {
         let mut ready = candidates
             .into_iter()
-            .filter(|issue_id| self.is_ready(issue_id, state))
-            .map(|issue_id| TaskId::new(issue_id.to_string()).expect("issue ids are non-empty"))
+            .filter_map(|issue_id| self.issues.get(&issue_id))
+            .filter(|issue| !is_deferred(issue, now) && self.is_unblocked(&issue.id, state))
             .collect::<Vec<_>>();
-        ready.sort();
-        ready
+        ready.sort_by_key(|issue| (issue.priority, &issue.created_at, &issue.id));
+        ready.into_iter().map(|issue| task_id(&issue.id)).collect()
     }
 
-    fn is_ready(&self, issue_id: &IssueId, state: &MutableState) -> bool {
-        let mut stack = vec![issue_id.clone()];
-        let mut visited = BTreeSet::new();
-        while let Some(current) = stack.pop() {
-            if !visited.insert(current.clone()) {
-                continue;
+    /// Whether everything upstream has succeeded, however far up: a revision
+    /// may have put new work in front of a task that is already done.
+    fn is_unblocked(&self, issue_id: &IssueId, state: &MutableState) -> bool {
+        let mut upstream = self.blockers(issue_id).into_iter().collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        while let Some(blocker) = upstream.pop() {
+            let succeeded = state
+                .tasks
+                .get(&task_id(&blocker))
+                .is_some_and(|task| task.status == TaskStatus::Succeeded);
+            if !succeeded {
+                return false;
             }
-            for edge in self
-                .edges
-                .iter()
-                .filter(|edge| edge.source_id == current && edge.edge_type.is_scheduling())
-            {
-                let blocker_id = match TaskId::new(edge.target_id.to_string()) {
-                    Ok(id) => id,
-                    Err(_) => return false,
-                };
-                let Some(blocker) = state.tasks.get(&blocker_id) else {
-                    return false;
-                };
-                if blocker.status != TaskStatus::Succeeded {
-                    return false;
-                }
-                stack.push(edge.target_id.clone());
+            if seen.insert(blocker.clone()) {
+                upstream.extend(self.blockers(&blocker));
             }
         }
         true
     }
+
+    /// Whether a pending task is only held back by its date.
+    pub fn has_deferred_work(&self, state: &MutableState, now: &str) -> bool {
+        self.issues.values().any(|issue| {
+            is_deferred(issue, now)
+                && state
+                    .tasks
+                    .get(&task_id(&issue.id))
+                    .is_some_and(|task| task.status == TaskStatus::Pending)
+        })
+    }
 }
 
+impl PlanChange {
+    pub fn is_empty(&self) -> bool {
+        self.discovered.is_empty()
+            && self.ready.is_empty()
+            && self.invalidated.is_empty()
+            && self.superseded.is_empty()
+    }
+}
+
+fn is_deferred(issue: &Issue, now: &str) -> bool {
+    issue
+        .defer_until
+        .as_deref()
+        .is_some_and(|until| until > now)
+}
+
+fn task_id(issue_id: &IssueId) -> TaskId {
+    TaskId::new(issue_id.to_string()).expect("issue ids are non-empty")
+}
+
+/// What has to happen to a run for it to follow `new`. The run's own state
+/// says what it already knows, so the outcome is the same whether a revision
+/// is applied once, twice, or after a crash halfway.
 pub fn reconcile(
     old: &PlanGraph,
     new: &PlanGraph,
     state: &MutableState,
     superseded: Vec<TaskSupersession>,
-    _reason: &str,
+    now: &str,
 ) -> Result<PlanChange, PlanError> {
-    let old_ids = old
-        .issues
-        .values()
-        .filter(|issue| issue.kind == IssueKind::Task)
-        .map(|issue| &issue.id)
-        .collect::<BTreeSet<_>>();
-    let new_ids = new
-        .issues
-        .values()
-        .filter(|issue| issue.kind == IssueKind::Task)
-        .map(|issue| &issue.id)
-        .collect::<BTreeSet<_>>();
-    let superseded_old = superseded
-        .iter()
-        .map(|change| IssueId::new(change.task_id.to_string()).expect("task ids are non-empty"))
-        .collect::<BTreeSet<_>>();
     for change in &superseded {
-        let old_id =
-            IssueId::new(change.task_id.to_string()).map_err(|error| PlanError::InvalidGraph {
-                message: error.to_string(),
-            })?;
-        let replacement_id =
-            IssueId::new(change.replacement_task_id.to_string()).map_err(|error| {
-                PlanError::InvalidGraph {
-                    message: error.to_string(),
-                }
-            })?;
-        if !old.issues.contains_key(&old_id)
-            || new.issues.contains_key(&old_id)
-            || !new.issues.contains_key(&replacement_id)
-        {
-            return Err(PlanError::InvalidGraph {
-                message: format!(
-                    "invalid supersession {} -> {}",
-                    change.task_id, change.replacement_task_id
-                ),
-            });
-        }
-        if change.reason.trim().is_empty() {
-            return Err(PlanError::InvalidGraph {
-                message: format!("supersession {} has no reason", change.task_id),
-            });
-        }
+        validate_supersession(old, new, change)?;
     }
-
-    let mut discovered_ids = new_ids
-        .difference(&old_ids)
-        .map(|id| (*id).clone())
-        .collect::<Vec<_>>();
-    if state.tasks.is_empty() {
-        discovered_ids = new_ids.iter().map(|id| (*id).clone()).collect();
-    } else {
-        let missing = new_ids
-            .iter()
-            .filter(|id| {
-                !state
-                    .tasks
-                    .contains_key(&TaskId::new(id.to_string()).expect("issue ids are non-empty"))
-            })
-            .filter(|id| !discovered_ids.contains(id))
-            .map(|id| (*id).clone())
-            .collect::<Vec<_>>();
-        discovered_ids.extend(missing);
-    }
-    discovered_ids.sort();
-    discovered_ids.dedup();
-    for change in &superseded {
-        let replacement =
-            IssueId::new(change.replacement_task_id.to_string()).map_err(|error| {
-                PlanError::InvalidGraph {
-                    message: error.to_string(),
-                }
-            })?;
-        if !discovered_ids.contains(&replacement) {
-            discovered_ids.push(replacement);
-        }
-    }
-    discovered_ids.sort();
-
-    let invalidated = old_ids
-        .difference(&new_ids)
-        .filter(|id| !superseded_old.contains(**id))
-        .filter_map(|id| {
-            let task_id = TaskId::new((*id).to_string()).ok()?;
-            let task = state.tasks.get(&task_id)?;
-            (!matches!(
-                task.status,
-                TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Invalidated
-            ))
-            .then_some(task_id)
-        })
-        .collect::<Vec<_>>();
-
-    let discovered = discovered_ids
-        .iter()
-        .map(|id| TaskId::new(id.to_string()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| PlanError::InvalidGraph {
-            message: error.to_string(),
-        })?;
-    let ready_candidates = new
+    let planned = new
         .issues
         .values()
-        .filter(|issue| issue.kind == IssueKind::Task)
-        .map(|issue| &issue.id)
-        .filter(|id| {
-            let task_id = TaskId::new(id.to_string()).expect("issue ids are non-empty");
-            state
-                .tasks
-                .get(&task_id)
-                .is_some_and(|task| task.status == TaskStatus::Pending)
-                || discovered_ids.contains(id)
-        })
+        .filter(|issue| PlanGraph::is_runnable(issue))
+        .map(|issue| task_id(&issue.id))
+        .collect::<BTreeSet<_>>();
+
+    let discovered = planned
+        .iter()
+        .filter(|id| !state.tasks.contains_key(*id))
         .cloned()
+        .chain(
+            superseded
+                .iter()
+                .map(|change| change.replacement_task_id.clone()),
+        )
+        .collect::<BTreeSet<_>>();
+
+    let invalidated = state
+        .tasks
+        .values()
+        .filter(|task| !task.status.is_terminal() && !planned.contains(&task.task_id))
+        .map(|task| task.task_id.clone())
+        .filter(|id| !superseded.iter().any(|change| change.task_id == *id))
         .collect::<Vec<_>>();
-    let ready = new.ready_frontier(state, ready_candidates);
+
+    let activates = old != new;
+    let candidates = new
+        .issues
+        .values()
+        .filter(|issue| PlanGraph::is_runnable(issue))
+        .filter(|issue| match state.tasks.get(&task_id(&issue.id)) {
+            None => true,
+            Some(task) => {
+                task.status == TaskStatus::Pending || (activates && state.awaits_plan(task))
+            }
+        })
+        .map(|issue| issue.id.clone())
+        .collect::<Vec<_>>();
+    let ready = new.ready_frontier(state, candidates, now);
 
     Ok(PlanChange {
-        discovered,
+        discovered: discovered.into_iter().collect(),
         ready,
         invalidated,
         superseded,
     })
+}
+
+fn validate_supersession(
+    old: &PlanGraph,
+    new: &PlanGraph,
+    change: &TaskSupersession,
+) -> Result<(), PlanError> {
+    let issue_id = |id: &TaskId| {
+        IssueId::new(id.to_string()).map_err(|error| PlanError::InvalidGraph {
+            message: error.to_string(),
+        })
+    };
+    let retired = issue_id(&change.task_id)?;
+    let replacement = issue_id(&change.replacement_task_id)?;
+    if !old.issues.contains_key(&retired)
+        || new.issues.contains_key(&retired)
+        || !new.issues.contains_key(&replacement)
+    {
+        return Err(PlanError::InvalidGraph {
+            message: format!(
+                "invalid supersession {} -> {}",
+                change.task_id, change.replacement_task_id
+            ),
+        });
+    }
+    if change.reason.trim().is_empty() {
+        return Err(PlanError::InvalidGraph {
+            message: format!("supersession {} has no reason", change.task_id),
+        });
+    }
+    Ok(())
 }
 
 fn parse_issue_records(contents: &str) -> Result<Vec<Issue>, PlanError> {
@@ -319,6 +357,8 @@ mod tests {
 
     use super::{PlanGraph, reconcile};
 
+    const NOW: &str = "2026-09-30T00:00:00Z";
+
     fn issue(id: &str) -> crate::domain::Issue {
         crate::domain::Issue::from_draft(
             IssueId::new(id).expect("id"),
@@ -366,7 +406,7 @@ mod tests {
             },
         );
 
-        let change = reconcile(&old, &new, &state, Vec::new(), "plan update").expect("change");
+        let change = reconcile(&old, &new, &state, Vec::new(), NOW).expect("change");
         assert_eq!(
             change.discovered,
             vec![TaskId::new("ag-bbbbbb").expect("task")]
